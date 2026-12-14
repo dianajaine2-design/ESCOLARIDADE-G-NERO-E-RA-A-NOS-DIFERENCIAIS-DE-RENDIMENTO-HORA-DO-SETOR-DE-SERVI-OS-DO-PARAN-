@@ -1,6 +1,6 @@
-# Escolaridade, gênero e raça nos diferenciais de rendimento-hora do setor de serviços do Paraná (2019–2025)
+# Escolaridade, gênero e raça nos diferenciais de rendimento-hora do setor de serviços do Paraná (2019–2025): uma análise pela decomposição de Oaxaca-Blinder
 
-Material de replicação da monografia de Diana Jaíne (Ciências Econômicas, UNIOESTE, campus de Francisco Beltrão). O repositório reúne o documento R Markdown que reproduz as tabelas, os gráficos e os quadros de resultados da monografia: estatísticas descritivas, regressões M1 a M6 (com o modelo M5 de interação tripla entre escolaridade, sexo e raça/cor) e a decomposição de Oaxaca-Blinder, nos Modelos Base e Ampliado, com intervalos por pesos replicados do IBGE.
+Material de replicação da monografia de Diana Jaíne Dias de Moraes (Ciências Econômicas, UNIOESTE, campus de Francisco Beltrão). O repositório reúne o documento R Markdown que reproduz as tabelas, os gráficos e os quadros de resultados da monografia: estatísticas descritivas, regressões M1 a M6 (com o modelo M5 de interação tripla entre escolaridade, sexo e raça/cor) e a decomposição de Oaxaca-Blinder, nos Modelos Base e Ampliado, com intervalos por pesos replicados do IBGE.
 
 ## O que há aqui
 
@@ -53,6 +53,6 @@ Todos os arquivos são gravados na subpasta `resultados_R12`, criada dentro da p
 
 ## Como citar
 
-MORAES, Diana Jaíne Dias de. *Escolaridade, gênero e raça nos diferenciais de rendimento-hora do setor de serviços do Paraná (2019–2025)*. Monografia (Graduação em Ciências Econômicas) – Universidade Estadual do Oeste do Paraná, Francisco Beltrão, 2026.
+MORAES, Diana Jaíne Dias de. *Escolaridade, gênero e raça nos diferenciais de rendimento-hora do setor de serviços do Paraná (2019–2025): uma análise pela decomposição de Oaxaca-Blinder*. 2026. Monografia (Graduação em Ciências Econômicas) – Universidade Estadual do Oeste do Paraná, Francisco Beltrão, 2026.
 
 Fonte dos dados: IBGE. *Pesquisa Nacional por Amostra de Domicílios Contínua (PNAD Contínua)*, microdados trimestrais.
