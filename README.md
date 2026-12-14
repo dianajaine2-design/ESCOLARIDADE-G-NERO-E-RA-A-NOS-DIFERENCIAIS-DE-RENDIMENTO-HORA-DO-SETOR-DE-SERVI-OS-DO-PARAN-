@@ -53,6 +53,6 @@ Todos os arquivos são gravados na subpasta `resultados_R12`, criada dentro da p
 
 ## Como citar
 
-JAÍNE, Diana. *Escolaridade, gênero e raça nos diferenciais de rendimento-hora do setor de serviços do Paraná (2019–2025)*. Monografia (Graduação em Ciências Econômicas) – Universidade Estadual do Oeste do Paraná, Francisco Beltrão, 2026.
+MORAES, Diana Jaíne Dias de. *Escolaridade, gênero e raça nos diferenciais de rendimento-hora do setor de serviços do Paraná (2019–2025)*. Monografia (Graduação em Ciências Econômicas) – Universidade Estadual do Oeste do Paraná, Francisco Beltrão, 2026.
 
 Fonte dos dados: IBGE. *Pesquisa Nacional por Amostra de Domicílios Contínua (PNAD Contínua)*, microdados trimestrais.
