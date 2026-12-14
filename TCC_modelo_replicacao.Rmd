@@ -1,0 +1,2616 @@
+---
+title: "Escolaridade, gênero e raça nos diferenciais de rendimento-hora do setor de serviços do Paraná: 2019–2025"
+subtitle: "Monografia — Ciências Econômicas"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=FALSE, message=FALSE, warning=TRUE, error=FALSE)
+options(stringsAsFactors = FALSE)
+if (.Platform$OS.type=="unix") try(Sys.setlocale("LC_CTYPE","C.UTF-8"),silent=TRUE)
+```
+
+# Objetivo e sequência
+
+O relatório organiza a análise em cinco etapas: (1) descrição da amostra; (2) mensuração dos diferenciais de rendimento; (3) regressão salarial complementar; (4) decomposição de Oaxaca–Blinder; e (5) avaliação descritiva das hipóteses. A base corresponde ao quarto trimestre de 2019–2025, no Paraná. Os microdados são lidos dos arquivos oficiais do IBGE, com o leiaute da PNAD Contínua e a seleção da UF 41 e do quarto trimestre; o relatório gera o RDS com essa seleção quando ele ainda não existe. O recorte usa uma definição ampla de serviços (códigos 04 a 11 de `VD4010`): comércio e reparação de veículos, transporte, armazenagem e correio, alojamento e alimentação, informação e atividades correlatas, administração pública, educação e saúde, outros serviços e serviços domésticos. Agricultura, indústria, construção e atividades mal definidas ficam fora. Os grupos são homens brancos (referência), homens negros, mulheres brancas e mulheres negras. “Negros” reúne pessoas autodeclaradas pretas ou pardas.
+
+O componente não explicado de Oaxaca–Blinder não é prova direta de discriminação: também pode refletir variáveis omitidas, erros de mensuração e diferenças de especificação.
+
+# 1. Configuração e pacotes
+
+```{r}
+pacotes <- c("tidyverse", "haven", "scales", "readxl", "knitr", "survey", "digest", "MASS")
+faltam <- pacotes[!vapply(pacotes, requireNamespace, logical(1), quietly=TRUE)]
+if (length(faltam)) stop("Instale antes de continuar: ", paste(faltam, collapse=", "))
+library(tidyverse); library(haven); library(scales); library(readxl); library(knitr)
+```
+
+# 2. Importação da base e do deflator
+
+## 2.1 Caminhos
+
+O código procura `pnad_uf_2019_2025.rds` na pasta atual, na subpasta `dados_pnad` e na pasta imediatamente superior; se o RDS não existir, ele é gerado a partir dos microdados oficiais do IBGE (seção 2.1.1), e `TCC_PASTA_MICRODADOS` pode indicar outra pasta para esses arquivos. Assim, não duplica `dados_pnad` quando o R já está nessa pasta e permite reiniciar a execução a partir da pasta de resultados. Para usar outro local, defina `TCC_PASTA_DADOS` com o caminho da pasta que contém o RDS; uma configuração explícita inválida interrompe a execução, sem selecionar outra base silenciosamente. Não há abertura automática de seletor de arquivos. Opcionalmente, `TCC_ARQUIVO_DEFLATOR` informa um caminho absoluto diferente para a planilha. A execução que fundamenta esta revisão utiliza a base relida dos arquivos oficiais, com a planilha de referência abril–junho de 2026.
+
+```{r}
+# Opcional: Sys.setenv(TCC_PASTA_DADOS = "C:/caminho/Monografia/dados_pnad")
+# Para voltar à procura automática: Sys.unsetenv("TCC_PASTA_DADOS")
+localizar_pasta_dados <- function(
+    configurada=Sys.getenv("TCC_PASTA_DADOS", unset=""),
+    atual=getwd()) {
+  nome_base <- "pnad_uf_2019_2025.rds"
+  explicita <- nzchar(trimws(configurada))
+  candidatas <- if (explicita) configurada else
+    c(atual, file.path(atual, "dados_pnad"), dirname(atual))
+  candidatas <- unique(normalizePath(
+    path.expand(candidatas), winslash="/", mustWork=FALSE))
+  encontradas <- candidatas[
+    dir.exists(candidatas) &
+      file.exists(file.path(candidatas, nome_base))]
+  if (length(encontradas))
+    return(normalizePath(encontradas[1], winslash="/", mustWork=TRUE))
+  # O RDS ainda não existe: será gerado (seção 2.1.1) a partir dos microdados do IBGE.
+  tem_micro <- vapply(candidatas, function(p) dir.exists(p) &&
+    length(list.files(p, pattern="^PNADC_04[0-9]{4}.*\\.txt$", ignore.case=TRUE)) > 0, logical(1))
+  if (any(tem_micro)) {
+    message("RDS não encontrado; será gerado a partir dos microdados em: ", candidatas[tem_micro][1])
+    return(normalizePath(candidatas[tem_micro][1], winslash="/", mustWork=TRUE))
+  }
+  stop(
+    if (explicita) "TCC_PASTA_DADOS não aponta para uma pasta com o RDS nem com os microdados."
+    else "Não foi possível localizar o RDS nem os microdados da PNAD Contínua.",
+    "\nArquivo esperado: ", nome_base, " ou os arquivos PNADC_04AAAA*.txt (4º trimestre de 2019 a 2025)",
+    " e input_PNADC_trimestral.txt, publicados pelo IBGE.",
+    "\nPastas verificadas:\n", paste(candidatas, collapse="\n"),
+    "\nDefina Sys.setenv(TCC_PASTA_DADOS = \"C:/caminho/da/pasta\")",
+    "\nantes de executar novamente.", call.=FALSE)
+}
+pasta_dados <- localizar_pasta_dados()
+cat("Pasta de dados:", pasta_dados, "\n")
+
+# Todos os produtos gerados ficam separados dos microdados originais.
+pasta_saida <- file.path(pasta_dados, "resultados_R12")
+dir.create(pasta_saida, showWarnings=FALSE, recursive=TRUE)
+setwd(pasta_saida)
+knitr::opts_knit$set(root.dir=pasta_saida)
+cat("Pasta de saída:", normalizePath(pasta_saida, winslash="/", mustWork=FALSE), "\n")
+
+arquivo_base <- file.path(pasta_dados, "pnad_uf_2019_2025.rds")
+# Pasta com os microdados PNADC_04AAAA*.txt e o arquivo input_PNADC_trimestral.txt
+pasta_microdados <- path.expand(Sys.getenv("TCC_PASTA_MICRODADOS", unset=pasta_dados))
+# Para refazer o RDS mesmo que ele já exista: Sys.setenv(TCC_REFAZER_RDS = "1")
+refazer_rds <- identical(Sys.getenv("TCC_REFAZER_RDS", unset="0"), "1")
+pesos_rep <- sprintf("V1028%03d", 1:200)   # nomes dos 200 pesos replicados do IBGE
+```
+
+### 2.1.1 Geração do RDS a partir dos microdados do IBGE
+
+Para que qualquer pessoa possa replicar a análise com todas as informações, o relatório gera `pnad_uf_2019_2025.rds` quando ele ainda não existe (ou quando `TCC_REFAZER_RDS = "1"`). São necessários, na pasta de microdados (`TCC_PASTA_MICRODADOS`; por padrão, a pasta de dados): os sete arquivos de texto de largura fixa do **4º trimestre de 2019 a 2025** (`PNADC_04AAAA*.txt`, por exemplo `PNADC_042019.txt`) e o arquivo de layout `input_PNADC_trimestral.txt`, ambos publicados pelo IBGE. O código lê no layout a posição, a largura e o tipo de cada variável, extrai as 17 variáveis usadas e os 200 pesos replicados (`V1028001` a `V1028200`), mantém o **Paraná (UF 41)**, todas as pessoas, e empilha os sete anos. Havendo mais de um arquivo para o mesmo trimestre, usa-se o de nome mais recente, com aviso. Campos numéricos com casas decimais implícitas, como `V1028`, são convertidos conforme o layout. Os microdados originais não são alterados.
+
+```{r construir-rds, eval=(!file.exists(arquivo_base) || refazer_rds)}
+variaveis_rds <- c("Ano","Trimestre","UF","UPA","Estrato","V1028","V1023","V2007","V2009","V2010",
+                   "VD3004","VD4002","VD4009","VD4010","VD4011","VD4016","V4039")
+pesos_rep <- sprintf("V1028%03d", 1:200)       # 200 pesos replicados calibrados (intervalos por pesos replicados)
+variaveis_rds <- c(variaveis_rds, pesos_rep)
+
+# --- layout (arquivo input em formato SAS: "@0001 Ano $4.", "@0050 V1028 15.8" etc.)
+arquivo_input <- list.files(pasta_microdados, pattern = "^input_PNADC.*\\.txt$",
+                            ignore.case = TRUE, full.names = TRUE)
+if (!length(arquivo_input)) stop("Arquivo de layout input_PNADC*.txt não encontrado em: ", pasta_microdados)
+arquivo_input <- arquivo_input[1]
+linhas_input <- readLines(arquivo_input, encoding = "latin1", warn = FALSE)
+m <- stringr::str_match(linhas_input,
+        "^\\s*@\\s*(\\d+)\\s+([A-Za-z0-9_]+)\\s+(\\$?)\\s*(\\d+)\\.(\\d*)")
+m <- m[!is.na(m[, 1]), , drop = FALSE]
+layout <- tibble::tibble(inicio = as.integer(m[, 2]), nome = m[, 3], texto = m[, 4] == "$",
+                         largura = as.integer(m[, 5]),
+                         decimais = ifelse(m[, 6] == "", 0L, as.integer(m[, 6]))) |>
+  distinct(nome, .keep_all = TRUE) |> mutate(fim = inicio + largura - 1L)
+ausentes_layout <- setdiff(variaveis_rds, layout$nome)
+if (length(ausentes_layout)) stop("Variáveis não encontradas no layout: ", paste(head(ausentes_layout, 10), collapse = ", "),
+  if (any(pesos_rep %in% ausentes_layout)) " ... Os pesos replicados V1028001–V1028200 devem constar no layout e nos microdados do IBGE; sem eles não é possível calcular os intervalos por pesos replicados." else "")
+layout_uso <- layout |> filter(nome %in% variaveis_rds) |> arrange(inicio)
+
+# --- arquivos de microdados do 4º trimestre
+arqs <- list.files(pasta_microdados, pattern = "^PNADC_04[0-9]{4}.*\\.txt$",
+                   ignore.case = TRUE, full.names = TRUE)
+arqs <- tibble::tibble(arquivo = arqs, ano = as.integer(sub("^PNADC_04([0-9]{4}).*$", "\\1", basename(arqs), ignore.case = TRUE))) |>
+  filter(ano %in% 2019:2025) |> arrange(ano, basename(arquivo)) |>
+  group_by(ano) |> mutate(n_arquivos = n()) |> slice_tail(n = 1) |> ungroup()
+if (!setequal(arqs$ano, 2019:2025))
+  stop("Faltam microdados do 4º trimestre para: ", paste(setdiff(2019:2025, arqs$ano), collapse = ", "),
+       ". Descompacte os arquivos .zip do IBGE na pasta de microdados.")
+if (any(arqs$n_arquivos > 1)) message("Mais de um arquivo para o mesmo ano; usado o de nome mais recente: ",
+                                      paste(basename(arqs$arquivo[arqs$n_arquivos > 1]), collapse = ", "))
+
+converter_campo <- function(x, texto, decimais) {
+  if (texto) return(x)                                  # códigos permanecem em texto (ex.: "04")
+  v <- suppressWarnings(as.numeric(x))
+  if (decimais > 0) v <- ifelse(grepl(".", x, fixed = TRUE), v, v / 10^decimais)  # decimais implícitos
+  v
+}
+ler_ano <- function(arquivo, ano, tam_bloco = 50000L) {
+  cat("Lendo", basename(arquivo), "(filtrando o Paraná em blocos de", format(tam_bloco, big.mark = ".", decimal.mark = ","), "linhas)...\n")
+  uf <- layout_uso[layout_uso$nome == "UF", ]
+  con <- file(arquivo, open = "r", encoding = "latin1"); on.exit(close(con))
+  mantidas <- list(); lidas <- 0L
+  repeat {
+    bloco <- readLines(con, n = tam_bloco, warn = FALSE)
+    if (!length(bloco)) break
+    lidas <- lidas + length(bloco)
+    mantidas[[length(mantidas) + 1L]] <- bloco[trimws(substr(bloco, uf$inicio, uf$fim)) == "41"]
+    cat("  ", format(lidas, big.mark = ".", decimal.mark = ","), "linhas lidas\r")
+  }
+  cat("\n")
+  linhas <- unlist(mantidas, use.names = FALSE)
+  if (!length(linhas)) stop("Nenhuma linha do Paraná (UF = 41) em ", basename(arquivo), ". Confira o layout input_PNADC*.txt.")
+  # extrai as colunas de interesse das linhas do Paraná (posições fixas do layout)
+  d <- tibble::as_tibble(setNames(lapply(seq_len(nrow(layout_uso)), function(k)
+         converter_campo(trimws(substr(linhas, layout_uso$inicio[k], layout_uso$fim[k])),
+                         layout_uso$texto[k], layout_uso$decimais[k])), layout_uso$nome))
+  stopifnot(all(as.integer(d$Ano) == ano), all(trimws(as.character(d$Trimestre)) == "4"))
+  cat("  ->", nrow(d), "pessoas no Paraná\n")
+  d
+}
+base_rds <- purrr::map2_dfr(arqs$arquivo, arqs$ano, ler_ano)
+saveRDS(base_rds, arquivo_base)
+cat("RDS gerado:", arquivo_base, "|", nrow(base_rds), "pessoas (Paraná, 4º tri 2019–2025)\n")
+print(count(base_rds, Ano))
+rm(base_rds)
+```
+
+### 2.1.2 Importação do RDS
+
+```{r importacao-rds}
+if (!file.exists(arquivo_base)) stop("RDS não encontrado: ", arquivo_base,
+  "\nAjuste `arquivo_base` para o nome real do RDS que contém os microdados.")
+base_bruta <- readRDS(arquivo_base)
+base_bruta$.id_linha <- seq_len(nrow(base_bruta))
+cat("Base carregada:", nrow(base_bruta), "linhas e", ncol(base_bruta), "colunas\n")
+names(base_bruta) <- trimws(names(base_bruta))
+```
+
+## 2.2 Leitura do deflator
+
+O código espera as colunas Ano, trim, UF e Habitual. A seleção do arquivo e a unicidade por ano são verificadas; o script para deliberadamente quando há ambiguidade. A documentação do IBGE fundamenta o uso do fator Habitual e a referência monetária de abril–junho de 2026.
+
+```{r}
+# O arquivo deve ser escolhido explicitamente quando houver mais de um candidato.
+zip_def <- list.files(pasta_dados, pattern="^Deflatores?\\.zip$", full.names=TRUE, ignore.case=TRUE)
+xls_def <- list.files(pasta_dados, pattern="\\.(xls|xlsx)$", full.names=TRUE, recursive=TRUE, ignore.case=TRUE)
+csv_def <- list.files(pasta_dados, pattern="deflat.*\\.csv$", full.names=TRUE, recursive=TRUE, ignore.case=TRUE)
+candidatos_deflator <- unique(c(zip_def, xls_def[grepl("deflat|pnadc", basename(xls_def), ignore.case=TRUE)], csv_def))
+if (!length(candidatos_deflator)) stop("Nenhum arquivo candidato a deflator encontrado em ", pasta_dados)
+knitr::kable(tibble::tibble(Candidato=normalizePath(candidatos_deflator, winslash="/", mustWork=FALSE)),
+             caption="Arquivos candidatos a deflator — selecione o arquivo oficial correto")
+
+# Informe aqui o caminho exato do arquivo oficial se houver ambiguidade.
+# Para ZIP, o script só aceita automaticamente se houver uma única planilha/CSV elegível dentro dele.
+arquivo_deflator_escolhido <- path.expand(Sys.getenv("TCC_ARQUIVO_DEFLATOR",
+  unset=file.path(pasta_dados, "deflator_PNADC_2026_trimestral_040506.xls")))
+arquivo_deflator_escolhido <- normalizePath(arquivo_deflator_escolhido,winslash="/",mustWork=TRUE)
+cat("Deflator utilizado:",arquivo_deflator_escolhido,"\\n")
+if (!nzchar(arquivo_deflator_escolhido)) {
+  if (length(candidatos_deflator) != 1) stop("PENDÊNCIA: há zero ou mais de um arquivo candidato. Defina `arquivo_deflator_escolhido` com o caminho correto após conferir a documentação do IBGE.")
+  arquivo_deflator_escolhido <- candidatos_deflator[1]
+}
+if (!file.exists(arquivo_deflator_escolhido)) stop("Arquivo de deflator não encontrado: ", arquivo_deflator_escolhido)
+if (grepl("\\.zip$", arquivo_deflator_escolhido, ignore.case=TRUE)) {
+  z <- unzip(arquivo_deflator_escolhido, list=TRUE)
+  internos <- z$Name[grepl("\\.(xls|xlsx|csv)$", z$Name, ignore.case=TRUE)]
+  if (length(internos) != 1) stop("PENDÊNCIA: o ZIP tem ", length(internos), " planilhas/CSVs candidatos. Extraia e indique explicitamente o arquivo correto.")
+  tmp <- tempfile("deflator_"); dir.create(tmp)
+  unzip(arquivo_deflator_escolhido, files=internos[1], exdir=tmp)
+  arquivo_deflator <- file.path(tmp, internos[1])
+} else arquivo_deflator <- arquivo_deflator_escolhido
+
+if (grepl("\\.csv$", arquivo_deflator, ignore.case=TRUE)) {
+  deflator_bruto <- readr::read_csv2(arquivo_deflator, show_col_types=FALSE,
+    locale=readr::locale(decimal_mark=",", grouping_mark="."))
+} else deflator_bruto <- readxl::read_excel(arquivo_deflator, sheet=1)
+names(deflator_bruto) <- trimws(names(deflator_bruto))
+esperadas_def <- c("Ano", "trim", "UF", "Habitual")
+if (!all(esperadas_def %in% names(deflator_bruto))) {
+  stop("Deflator precisa ter colunas Ano, trim, UF, Habitual. Encontradas: ",
+       paste(names(deflator_bruto), collapse=", "),
+       "\nNão renomeie colunas por suposição; confira o cabeçalho/documentação e ajuste o bloco de leitura.")
+}
+deflator_candidatos <- deflator_bruto |>
+  transmute(Ano=suppressWarnings(as.integer(as.character(Ano))), trimestre=trimws(as.character(trim)),
+            uf_def=trimws(as.character(UF)),
+            deflator_habitual=suppressWarnings(as.numeric(as.character(Habitual)))) |>
+  filter(uf_def=="41", trimestre %in% c("10-11-12","4","04"),
+         Ano %in% 2019:2025, is.finite(deflator_habitual), deflator_habitual>0)
+
+# Não usa distinct(Ano): duplicatas precisam ser investigadas, nunca apagadas silenciosamente.
+duplicatas_deflator <- deflator_candidatos |> count(Ano, name="linhas_por_ano") |> filter(linhas_por_ano != 1)
+knitr::kable(deflator_candidatos, digits=6, caption="Linhas candidatas de deflator para Paraná e quarto trimestre")
+if (nrow(duplicatas_deflator)) {
+  knitr::kable(duplicatas_deflator, caption="ERRO: anos com zero ou múltiplos fatores após os filtros")
+  stop("PENDÊNCIA: o deflator não tem exatamente uma linha por ano após os filtros. Verifique trimestre, UF, versão e estrutura; nenhuma linha foi descartada automaticamente.")
+}
+deflator_final <- deflator_candidatos |> select(Ano, deflator_habitual) |> arrange(Ano)
+if (!setequal(deflator_final$Ano, 2019:2025)) stop("PENDÊNCIA: não há exatamente um fator para cada ano de 2019 a 2025.")
+knitr::kable(deflator_final, digits=6, caption="Deflatores habituais aplicados ao Paraná no quarto trimestre")
+
+# Integridade da planilha cuja origem e referência monetária foram documentadas.
+# Uma versão diferente exige nova conferência, não ativação manual do indicador.
+sha_deflator <- digest::digest(arquivo_deflator, algo="sha256", file=TRUE)
+sha_validado <- "06b6cd1a4b2f992cc25a98b8e10926cdddcab6e2c0f0685b1ec3d03f255e6310"
+if (!identical(sha_deflator, sha_validado))
+  stop("A planilha difere da versão oficial validada em 30/10/2026. Refaça a conferência; não force TRUE.")
+CONFIRMOU_DEFLATOR_IBGE <- TRUE
+referencia_precos <- "preços médios de abril a junho de 2026"
+readr::write_excel_csv2(deflator_final, "deflatores_validados_PR_4tri.csv")
+cat("Deflator oficial validado. Referência:", referencia_precos, "\n")
+
+```
+
+Validação de 30 out. 2026: o arquivo enviado tem o mesmo SHA-256 do arquivo contido no ZIP oficial do IBGE. A série termina em abril–junho de 2026, quando Habitual = 1 para todas as UFs. Os valores estão a preços médios de abril–junho de 2026. Multiplica-se VD4016 nominal por Habitual, conforme a [orientação trimestral do IBGE](https://ftp.ibge.gov.br/Trabalho_e_Rendimento/Pesquisa_Nacional_por_Amostra_de_Domicilios_continua/Trimestral/Microdados/Documentacao/PNADcIBGE_Deflator_Trimestral.pdf). A metodologia utiliza IPCA; para o Paraná, o índice representativo é o da RM de Curitiba, conforme a [nota de deflacionamento](https://ftp.ibge.gov.br/Trabalho_e_Rendimento/Pesquisa_Nacional_por_Amostra_de_Domicilios_continua/Mensal/Notas_tecnicas/nota_tecnica_02_pnadc_mensal.pdf). Não é INPC de dezembro de 2025. A releitura dos arquivos oficiais foi confrontada com a base recebida em 242 variáveis por ano, de 2019 a 2025, sem diferenças nos valores comparados; o registro está em comparacao_com_base_recebida.csv. A aplicação de Habitual nesta execução ocorre uma única vez, sobre VD4016 nominal.
+
+# 3. Construção da base analítica
+
+## 3.1 Verificação de variáveis
+
+```{r}
+minimas <- c("Ano","Trimestre","UF","V2007","V2010","V2009","VD3004","VD4010","VD4016","V4039","V1028")
+faltantes <- setdiff(minimas, names(base_bruta))
+if (length(faltantes)) stop("Variáveis essenciais ausentes: ", paste(faltantes, collapse=", "))
+opcionais <- c("VD4002","VD4009","VD4011","UPA","Estrato")
+knitr::kable(tibble(Variavel=opcionais, Disponivel=opcionais %in% names(base_bruta)),
+             caption="Conferência de variáveis opcionais")
+```
+
+## 3.2 Filtros e variáveis derivadas
+
+Os códigos de atividade (`VD4010`) devem ser conferidos no dicionário da versão dos microdados. O mapa de atividades abaixo segue o dicionário da PNAD Contínua (12 grupamentos). A leitura da planilha e a verificação de integridade interrompem a execução se o arquivo não corresponder à versão documentada.
+
+```{r}
+## Conversão segura de códigos (funciona com variáveis rotuladas ou não)
+cod_int <- function(x) {
+  if (haven::is.labelled(x)) as.integer(haven::zap_labels(x))
+  else suppressWarnings(as.integer(as.character(x)))
+}
+base_pr <- base_bruta |>
+  mutate(Ano=suppressWarnings(as.integer(as.character(Ano))),
+    trim_chr=trimws(as.character(Trimestre)), uf_chr=trimws(as.character(UF)),
+    sexo_cod=cod_int(V2007), raca_cod=cod_int(V2010), idade=cod_int(V2009),
+    atividade_cod=sprintf("%02d", cod_int(VD4010)),
+    escolaridade_cod=cod_int(VD3004),
+    rendimento_nominal=suppressWarnings(as.numeric(as.character(VD4016))),
+    horas_semanais=suppressWarnings(as.numeric(as.character(V4039))),
+    peso=suppressWarnings(as.numeric(as.character(V1028))),
+    tipo_area_oficial=cod_int(V1023)) |>
+  filter(uf_chr=="41", trim_chr %in% c("4","04"), Ano %in% 2019:2025)
+if (all(base_pr$atividade_cod=="NA")) stop("VD4010 não pôde ser lido como código numérico; verifique o tipo da variável.")
+readr::write_excel_csv2(base_pr |> count(Ano, trim_chr, uf_chr, name="N"), "diagnostico_recorte_ano_trimestre_uf.csv")
+knitr::kable(base_pr |> count(Ano, trim_chr, uf_chr, name="N"), caption="Diagnóstico do recorte temporal e geográfico")
+if ("VD4002" %in% names(base_pr)) {
+  base_pr <- base_pr |> mutate(condicao_ocupacao=suppressWarnings(as.numeric(as.character(VD4002)))) |>
+    filter(condicao_ocupacao==1)
+} else warning("VD4002 não está disponível: confirme que a base já contém apenas ocupados.")
+```
+
+```{r}
+## DIAGNÓSTICO DE VD4010 (2025, rendimento nominal; só para identificar as atividades).
+## Compare cada código com o perfil esperado: ex.: serviços domésticos ≈ 90% mulheres e
+## rendimento-hora baixo; transporte ≈ maioria de homens; educação/saúde ≈ maioria de mulheres.
+diag_vd4010 <- base_pr |>
+  filter(Ano==max(Ano), sexo_cod %in% c(1,2), is.finite(rendimento_nominal), rendimento_nominal>0,
+         is.finite(horas_semanais), horas_semanais>0, is.finite(peso)) |>
+  mutate(rend_hora_nominal=rendimento_nominal/(horas_semanais*52/12)) |>
+  group_by(atividade_cod) |>
+  summarise(n=n(), pct_mulheres=100*weighted.mean(sexo_cod==2,peso),
+            pct_negros=100*weighted.mean(raca_cod %in% c(2,4),peso),
+            pct_dos_ocupados=NA_real_, rend_hora_mediano=median(rend_hora_nominal), .groups="drop") |>
+  mutate(pct_dos_ocupados=100*n/sum(n)) |> arrange(atividade_cod)
+knitr::kable(diag_vd4010, digits=1, caption="Diagnóstico dos códigos de VD4010 (Paraná, 4º tri de 2025)")
+readr::write_excel_csv2(diag_vd4010, "diagnostico_vd4010.csv")
+readr::write_excel_csv2(base_pr |> count(atividade_cod, sort=TRUE), "frequencia_codigos_vd4010.csv")
+if (!is.null(attr(base_bruta$VD4010,"labels"))) print(attr(base_bruta$VD4010,"labels"))
+```
+
+```{r mapa-atividades}
+
+# Mapa oficial de VD4010, conforme o dicionário da PNAD Contínua
+mapa_atividade <- tibble::tibble(
+  atividade_cod = 1:12,
+  atividade = c(
+    "Agricultura, pecuária, produção florestal, pesca e aquicultura",
+    "Indústria geral",
+    "Construção",
+    "Comércio e reparação de veículos automotores",
+    "Transporte, armazenagem e correio",
+    "Alojamento e alimentação",
+    "Informação, comunicação, finanças, atividades imobiliárias, profissionais e administrativas",
+    "Administração pública, defesa e seguridade social",
+    "Educação, saúde humana e serviços sociais",
+    "Outros serviços",
+    "Serviços domésticos",
+    "Atividades mal definidas"
+  ),
+  # Definição operacional ampla de serviços (códigos 04 a 11): inclui comércio e transporte.
+  servicos = atividade_cod %in% 4:11
+)
+
+# Padroniza o código original e associa as descrições oficiais.
+base_pr <- base_pr |>
+  dplyr::mutate(
+    atividade_cod = suppressWarnings(as.integer(as.character(atividade_cod)))
+  ) |>
+  dplyr::select(-dplyr::any_of(c("atividade", "servicos"))) |>
+  dplyr::left_join(mapa_atividade, by = "atividade_cod")
+
+# Diagnóstico da classificação aplicada
+knitr::kable(
+  base_pr |> dplyr::count(atividade_cod, atividade, servicos, sort = TRUE),
+  caption = "Conferência das categorias de atividade econômica"
+)
+
+# Exporta a frequência dos códigos
+readr::write_excel_csv2(
+  base_pr |> dplyr::count(atividade_cod, sort = TRUE),
+  "frequencia_codigos_vd4010.csv"
+)
+```
+
+```{r base-filtrada}
+
+## Controle da referência monetária
+if (!isTRUE(CONFIRMOU_DEFLATOR_IBGE)) {
+  warning("ATENÇÃO: CONFIRMOU_DEFLATOR_IBGE = FALSE. Os rendimentos reais usam o fator Habitual ",
+          "sem confirmação documental; registre a conferência antes de citar valores reais.")
+}
+
+rotulos_esc <- c(
+  "Sem instrução",
+  "Fundamental incompleto",
+  "Fundamental completo",
+  "Médio incompleto",
+  "Médio completo",
+  "Superior incompleto",
+  "Superior completo"
+)
+
+base_filtrada <- base_pr |>
+  dplyr::filter(
+    servicos,
+    sexo_cod %in% c(1, 2),
+    raca_cod %in% c(1, 2, 4),
+    idade >= 14,
+    escolaridade_cod %in% 1:7,
+    is.finite(idade),
+    is.finite(rendimento_nominal),
+    rendimento_nominal > 0,
+    is.finite(horas_semanais),
+    horas_semanais > 0,
+    is.finite(peso),
+    peso > 0
+  ) |>
+  dplyr::mutate(
+    escolaridade_fator = factor(
+      escolaridade_cod,
+      levels = 1:7,
+      labels = rotulos_esc
+    ),
+    sexo = dplyr::case_when(
+      sexo_cod == 1 ~ "Homem",
+      sexo_cod == 2 ~ "Mulher"
+    ),
+    cor_raca = dplyr::case_when(
+      raca_cod == 1 ~ "Branca",
+      raca_cod %in% c(2, 4) ~ "Negra"
+    ),
+    grupo = dplyr::case_when(
+      sexo == "Homem" & cor_raca == "Branca" ~ "Homens brancos",
+      sexo == "Homem" & cor_raca == "Negra" ~ "Homens negros",
+      sexo == "Mulher" & cor_raca == "Branca" ~ "Mulheres brancas",
+      sexo == "Mulher" & cor_raca == "Negra" ~ "Mulheres negras"
+    ),
+    grupo = factor(
+      grupo,
+      levels = c(
+        "Homens brancos",
+        "Homens negros",
+        "Mulheres brancas",
+        "Mulheres negras"
+      )
+    ),
+    idade_sq = idade^2,
+    horas_mensais = horas_semanais * 52 / 12,
+    atividade = factor(atividade),
+    tipo_area = factor(dplyr::case_when(
+      tipo_area_oficial == 1L ~ "Capital",
+      tipo_area_oficial == 2L ~ "RM de Curitiba, exceto capital",
+      tipo_area_oficial == 4L ~ "Resto do Paraná"
+    ), levels=c("Capital","RM de Curitiba, exceto capital","Resto do Paraná"))
+  ) |>
+  dplyr::left_join(deflator_final, by = "Ano") |>
+  dplyr::mutate(
+    rendimento_real = rendimento_nominal * deflator_habitual,
+    rendimento_hora = rendimento_real / horas_mensais,
+    ln_rendimento_hora = log(rendimento_hora)
+  ) |>
+  dplyr::filter(
+    is.finite(rendimento_hora),
+    rendimento_hora > 0,
+    is.finite(ln_rendimento_hora)
+  )
+
+if (!nrow(base_filtrada)) {
+  stop("A base ficou vazia. Revise filtros, códigos e deflator.")
+}
+
+if (anyNA(base_filtrada$atividade)) {
+  stop("Há atividades sem classificação. Revise o mapa VD4010.")
+}
+
+if (anyNA(base_filtrada$deflator_habitual)) {
+  stop("Há observações sem deflator. Revise a junção por Ano.")
+}
+
+# Posição na ocupação (VD4009), se disponível.
+if ("VD4009" %in% names(base_filtrada)) {
+  base_filtrada <- base_filtrada |>
+    dplyr::mutate(
+      posicao_ocupacao = haven::as_factor(VD4009)
+    )
+}
+
+# Grupamento ocupacional (VD4011), com rótulos oficiais aplicados.
+rotulos_vd4011 <- c(
+  "1"  = "Diretores e gerentes",
+  "2"  = "Profissionais das ciências e intelectuais",
+  "3"  = "Técnicos e profissionais de nível médio",
+  "4"  = "Trabalhadores de apoio administrativo",
+  "5"  = "Trabalhadores dos serviços, vendedores dos comércios e mercados",
+  "6"  = "Trabalhadores qualificados da agropecuária, florestais, da caça e da pesca",
+  "7"  = "Trabalhadores qualificados, operários e artesãos da construção, das artes mecânicas e outros ofícios",
+  "8"  = "Operadores de instalações e máquinas e montadores",
+  "9"  = "Ocupações elementares",
+  "10" = "Membros das forças armadas, policiais e bombeiros militares",
+  "11" = "Ocupações maldefinidas"
+)
+
+if ("VD4011" %in% names(base_filtrada)) {
+  base_filtrada <- base_filtrada |>
+    dplyr::mutate(
+      grupamento_ocupacional = factor(
+        unname(rotulos_vd4011[as.character(cod_int(VD4011))]),
+        levels = unname(rotulos_vd4011)
+      )
+    )
+}
+
+     
+```
+
+```{r}
+knitr::kable(
+  base_filtrada |>
+    dplyr::count(Ano, grupo) |>
+    tidyr::pivot_wider(
+      names_from = grupo,
+      values_from = n,
+      values_fill = 0
+    ),
+  caption = "Número de observações por ano e grupo de sexo e raça"
+)
+```
+
+```{r}
+base_pr |>
+  dplyr::count(Ano, Trimestre) |>
+  dplyr::arrange(Ano, Trimestre) |>
+  knitr::kable(
+    caption = "Distribuição das observações por ano e trimestre"
+  )
+```
+
+### 3.2A Diagnósticos de conferência (não entram nos resultados)
+
+Os blocos abaixo servem apenas para conferir códigos, ausências e valores extremos. Os que dependem de variáveis opcionais (`VD4019`, `VD4031`, `VD3005`, `UPA`, `Estrato`) só são executados se elas existirem na base. Nenhum resultado da monografia depende deles.
+
+```{r flags-diagnostico}
+tem_VD4019 <- all(c("VD4019","VD4031") %in% names(base_pr))
+tem_VD3005 <- "VD3005" %in% names(base_pr)
+# Os blocos que usam base_filtrada só rodam se VD3005 tiver sido mantida nela
+tem_VD3005_filtrada <- "VD3005" %in% names(base_filtrada)
+tem_estrutura <- all(c("V1028","UPA","Estrato","VD4019","VD4031","VD3005") %in% names(base_pr))
+```
+
+```{r}
+names(base_filtrada)
+```
+
+```{r}
+base_filtrada |>
+  dplyr::summarise(
+    observacoes = dplyr::n(),
+    deflator_ausente = sum(is.na(deflator_habitual)),
+    rendimento_real_ausente = sum(is.na(rendimento_real)),
+    rendimento_hora_ausente = sum(is.na(rendimento_hora)),
+    log_ausente = sum(is.na(ln_rendimento_hora)),
+    menor_ano = min(Ano, na.rm = TRUE),
+    maior_ano = max(Ano, na.rm = TRUE)
+  )
+```
+
+```{r}
+print(
+  base_filtrada |>
+    dplyr::summarise(
+      observacoes = dplyr::n(),
+      deflator_ausente = sum(is.na(deflator_habitual)),
+      rendimento_real_ausente = sum(is.na(rendimento_real)),
+      rendimento_hora_ausente = sum(is.na(rendimento_hora)),
+      log_ausente = sum(is.na(ln_rendimento_hora)),
+      menor_ano = min(Ano, na.rm = TRUE),
+      maior_ano = max(Ano, na.rm = TRUE)
+    ),
+  width = Inf
+)
+```
+
+```{r}
+summary(base_filtrada$rendimento_real)
+summary(base_filtrada$rendimento_hora)
+summary(base_filtrada$ln_rendimento_hora)
+```
+
+```{r}
+base_filtrada |>
+  dplyr::select(
+    Ano, VD4016, rendimento_nominal,
+    deflator_habitual, rendimento_real,
+    horas_semanais, horas_mensais,
+    rendimento_hora, ln_rendimento_hora,
+    peso, grupo
+  ) |>
+  dplyr::arrange(dplyr::desc(rendimento_hora)) |>
+  dplyr::slice_head(n = 15) |>
+  print(width = Inf)
+
+```
+
+```{r}
+base_filtrada |>
+  dplyr::summarise(
+    total = dplyr::n(),
+    rendimento_100mil_ou_mais =
+      sum(rendimento_nominal >= 100000, na.rm = TRUE),
+    rendimento_50mil_ou_mais =
+      sum(rendimento_nominal >= 50000, na.rm = TRUE),
+    rendimento_20mil_ou_mais =
+      sum(rendimento_nominal >= 20000, na.rm = TRUE),
+    rendimento_nominal_max =
+      max(rendimento_nominal, na.rm = TRUE)
+  ) |>
+  print(width = Inf)
+```
+
+```{r}
+summary(base_pr$VD4016)
+summary(base_pr$rendimento_nominal)
+
+base_pr |>
+  dplyr::select(Ano, Trimestre, VD4016, rendimento_nominal) |>
+  dplyr::filter(VD4016 >= 100000) |>
+  head(20) |>
+  print(width = Inf)
+```
+
+```{r}
+base_filtrada |>
+  dplyr::filter(rendimento_nominal >= 20000) |>
+  dplyr::count(Ano, grupo, name = "casos_20mil_ou_mais") |>
+  dplyr::arrange(Ano, grupo) |>
+  print(n = Inf)
+```
+
+```{r}
+base_filtrada |>
+  dplyr::group_by(Ano, grupo) |>
+  dplyr::summarise(
+    total = dplyr::n(),
+    casos_20mil = sum(rendimento_nominal >= 20000, na.rm = TRUE),
+    proporcao_20mil = 100 * casos_20mil / total,
+    .groups = "drop"
+  ) |>
+  dplyr::arrange(Ano, grupo) |>
+  print(n = Inf)
+```
+
+```{r}
+base_filtrada |>
+  dplyr::group_by(Ano, grupo) |>
+  dplyr::summarise(
+    n = dplyr::n(),
+    rendimento_hora_mediano = median(
+      rendimento_hora,
+      na.rm = TRUE
+    ),
+    rendimento_hora_medio = mean(
+      rendimento_hora,
+      na.rm = TRUE
+    ),
+    escolaridade_media = mean(
+      escolaridade_cod,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) |>
+  dplyr::arrange(Ano, grupo) |>
+  print(n = Inf)
+```
+
+```{r}
+# Conferir os códigos presentes
+base_filtrada |>
+  dplyr::count(escolaridade_cod, escolaridade_fator) |>
+  dplyr::arrange(escolaridade_cod) |>
+  print(n = Inf)
+
+# Conferir as variáveis de escolaridade disponíveis
+grep(
+  "VD300|escol|educ",
+  names(base_pr),
+  value = TRUE,
+  ignore.case = TRUE
+)
+```
+
+```{r}
+# Bloco opcional: só executa se as variáveis existirem (vale também ao rodar o bloco isoladamente)
+if (tem_VD3005_filtrada) withAutoprint({
+# Conferir a distribuição de VD3004
+table(base_filtrada$VD3004, useNA = "ifany")
+
+# Conferir a distribuição de VD3005
+table(base_filtrada$VD3005, useNA = "ifany")
+
+# Conferir a relação entre os códigos usados no seu TCC
+# e as variáveis originais do IBGE
+base_filtrada |>
+  dplyr::count(
+    escolaridade_cod,
+    escolaridade_fator,
+    VD3004,
+    VD3005
+  ) |>
+  dplyr::arrange(escolaridade_cod, VD3004, VD3005) |>
+  print(n = 50)
+}, echo = FALSE)
+```
+
+```{r}
+# Bloco opcional: só executa se as variáveis existirem (vale também ao rodar o bloco isoladamente)
+if (tem_VD3005_filtrada) withAutoprint({
+# Verificar classes e valores únicos
+class(base_filtrada$VD3005)
+sort(unique(base_filtrada$VD3005))
+
+# Criar uma versão numérica para análise,
+# preservando a variável original
+base_filtrada <- base_filtrada |>
+  dplyr::mutate(
+    anos_estudo_cod = suppressWarnings(
+      as.numeric(as.character(VD3005))
+    )
+  )
+
+# Conferir a distribuição da nova variável
+summary(base_filtrada$anos_estudo_cod)
+table(base_filtrada$anos_estudo_cod, useNA = "ifany")
+}, echo = FALSE)
+```
+
+```{r}
+# Bloco opcional: só executa se as variáveis existirem (vale também ao rodar o bloco isoladamente)
+if (tem_VD3005_filtrada) withAutoprint({
+base_filtrada <- base_filtrada |>
+  dplyr::mutate(
+    anos_estudo = as.numeric(as.character(VD3005))
+  )
+
+base_filtrada |>
+  dplyr::group_by(Ano, grupo) |>
+  dplyr::summarise(
+    n = dplyr::n(),
+    media_anos_estudo = mean(anos_estudo, na.rm = TRUE),
+    mediana_anos_estudo = median(anos_estudo, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  dplyr::arrange(Ano, grupo) |>
+  print(n = Inf)
+}, echo = FALSE)
+```
+
+```{r}
+# Identificar as variáveis de peso e desenho amostral
+grep(
+  "V1028|V1020|V1022|UPA|estrato|peso",
+  names(base_pr),
+  value = TRUE,
+  ignore.case = TRUE
+)
+
+# Conferir as variáveis de rendimento e horas
+grep(
+  "VD4016|VD4019|VD4031|VD3005",
+  names(base_pr),
+  value = TRUE
+)
+
+# Conferir a variável de atividade econômica
+grep(
+  "VD401[0-9]|CNAE|atividade",
+  names(base_pr),
+  value = TRUE
+)
+```
+
+```{r}
+# Bloco opcional: só executa se as variáveis existirem (vale também ao rodar o bloco isoladamente)
+if (tem_estrutura) withAutoprint({
+# Verificar os tipos das variáveis
+str(base_pr[c(
+  "V1028", "UPA", "Estrato",
+  "VD4016", "VD4019", "VD4031",
+  "VD3004", "VD3005"
+)])
+
+# Verificar os nomes e as descrições disponíveis
+summary(base_pr$V1028)
+summary(base_pr$VD4016)
+summary(base_pr$VD4019)
+summary(base_pr$VD4031)
+
+# Conferir a relação entre rendimento e horas
+base_pr |>
+  dplyr::select(
+    Ano, VD4016, VD4019, VD4031,
+    V1028, UPA, Estrato
+  ) |>
+  dplyr::filter(
+    is.finite(VD4016),
+    is.finite(VD4019)
+  ) |>
+  head(10)
+}, echo = FALSE)
+```
+
+```{r}
+# Bloco opcional: só executa se as variáveis existirem (vale também ao rodar o bloco isoladamente)
+if (tem_VD4019) withAutoprint({
+# Comparar rendimentos e verificar diferenças
+base_pr |>
+  dplyr::summarise(
+    n = dplyr::n(),
+    iguais = sum(VD4016 == VD4019, na.rm = TRUE),
+    diferentes = sum(VD4016 != VD4019, na.rm = TRUE),
+    ausentes_4016 = sum(is.na(VD4016)),
+    ausentes_4019 = sum(is.na(VD4019))
+  )
+
+# Conferir valores e ausências de horas habituais
+summary(base_pr$VD4031)
+sum(is.na(base_pr$VD4031))
+}, echo = FALSE)
+```
+
+```{r}
+# Bloco opcional: só executa se as variáveis existirem (vale também ao rodar o bloco isoladamente)
+if (tem_VD4019) withAutoprint({
+base_pr |>
+  dplyr::filter(
+    !is.na(VD4016),
+    !is.na(VD4019),
+    VD4016 != VD4019
+  ) |>
+  dplyr::select(
+    Ano,
+    VD4016,
+    VD4019,
+    VD4031,
+    sexo_cod,
+    raca_cod,
+    escolaridade_cod
+  ) |>
+  head(20)
+}, echo = FALSE)
+```
+
+```{r}
+# Bloco opcional: só executa se as variáveis existirem (vale também ao rodar o bloco isoladamente)
+if (tem_VD4019) withAutoprint({
+base_pr |>
+  dplyr::filter(
+    !is.na(VD4016),
+    !is.na(VD4019),
+    VD4016 != VD4019
+  ) |>
+  dplyr::count(Ano, name = "casos_diferentes") |>
+  dplyr::arrange(Ano)
+}, echo = FALSE)
+```
+
+```{r}
+# Bloco opcional: só executa se as variáveis existirem (vale também ao rodar o bloco isoladamente)
+if (tem_VD4019) withAutoprint({
+base_pr |>
+  dplyr::filter(
+    !is.na(VD4016),
+    !is.na(VD4019),
+    VD4016 != VD4019
+  ) |>
+  dplyr::select(
+    Ano, VD4016, VD4019, VD4031,
+    sexo_cod, raca_cod, escolaridade_cod
+  ) |>
+  head(20) |>
+  print(width = Inf)
+}, echo = FALSE)
+```
+
+```{r}
+names(base_pr)
+```
+
+```{r}
+grep(
+  "VD4016|VD4019|VD4031",
+  names(base_pr),
+  value = TRUE
+)
+```
+
+```{r}
+# Bloco opcional: só executa se as variáveis existirem (vale também ao rodar o bloco isoladamente)
+if (tem_VD4019) withAutoprint({
+base_pr |>
+  dplyr::summarise(
+    total = dplyr::n(),
+    rendimento_valido = sum(!is.na(VD4019) & VD4019 > 0),
+    horas_validas = sum(!is.na(VD4031) & VD4031 > 0),
+    ambos_validos = sum(
+      !is.na(VD4019) & VD4019 > 0 &
+      !is.na(VD4031) & VD4031 > 0
+    )
+  )
+}, echo = FALSE)
+```
+
+```{r}
+# Conferir os estados presentes
+base_pr |>
+  dplyr::count(UF, sort = TRUE)
+
+# Conferir a variável de serviços
+base_pr |>
+  dplyr::count(servicos, sort = TRUE)
+```
+
+## 3.3 Outliers e amostra final
+
+O corte principal usa os percentis 1 e 99 globais, não ponderados, do rendimento-hora. A sensibilidade sem corte é calculada adiante.
+
+```{r}
+base_sem_corte <- base_filtrada
+limites <- quantile(base_sem_corte$rendimento_hora, c(.01,.99), na.rm=TRUE, names=FALSE)
+names(limites) <- c("p01","p99")
+base_analitica <- base_sem_corte |>
+  filter(rendimento_hora>=limites["p01"], rendimento_hora<=limites["p99"])
+
+resumo_outliers <- base_sem_corte |>
+  mutate(fora=rendimento_hora<limites["p01"] | rendimento_hora>limites["p99"]) |>
+  group_by(Ano, grupo) |>
+  summarise(N_antes=n(), N_excluidas=sum(fora, na.rm=TRUE),
+    Percentual_excluido=100*N_excluidas/N_antes, .groups="drop")
+knitr::kable(resumo_outliers, digits=2, caption="Observações excluídas pelo corte de outliers")
+```
+
+```{r}
+cat("N antes:", nrow(base_sem_corte), "| N depois:", nrow(base_analitica), "\n")
+```
+
+# 4. Análise descritiva: descrição da amostra
+
+## Quadro 1 — Grupos analisados
+
+```{r}
+quadro1 <- tibble(
+  Grupo=c("Homens brancos","Homens negros","Mulheres brancas","Mulheres negras"),
+  Definicao=c("Homens autodeclarados brancos","Homens autodeclarados pretos ou pardos",
+              "Mulheres autodeclaradas brancas","Mulheres autodeclaradas pretas ou pardas"),
+  Papel=c("Referência","Comparação","Comparação","Comparação"))
+knitr::kable(quadro1, caption="Quadro 1 — Definição dos grupos")
+```
+
+## Quadro 2 — Variáveis utilizadas
+
+```{r}
+quadro2 <- tibble(
+  Variavel=c("Rendimento-hora real","Log do rendimento-hora real","Escolaridade","Idade","Idade ao quadrado",
+    "Atividade econômica","Posição na ocupação (VD4009)","Grupamento ocupacional (VD4011)","Peso amostral (V1028)"),
+  Operacionalizacao=c("VD4016 (rendimento habitual do trabalho principal) deflacionado / (V4039 × 52/12)",
+    "Logaritmo natural do rendimento-hora real","VD3004, sete níveis de instrução","Idade em anos","Idade ao quadrado",
+    "VD4010, códigos 04 a 11 (definição ampla de serviços, com comércio e transporte)","Usada se disponível; conferir dicionário",
+    "Usado se disponível; conferir dicionário","Peso final da pessoa"),
+  Uso=c("Resultado","Variável dependente Oaxaca","Controle (modelos Base e Ampliado)","Controle (Base e Ampliado)",
+    "Controle (Base e Ampliado)","Controle (Ampliado)","Controle (Ampliado)","Controle (Ampliado)",
+    "Ponderação das estimativas pontuais"))
+knitr::kable(quadro2, caption="Quadro 2 — Variáveis e operacionalização")
+```
+
+## Tabela 1 — Composição da amostra por ano e grupo
+
+```{r}
+tabela1 <- base_analitica |> count(Ano, grupo, name="Observacoes") |>
+  complete(Ano=2019:2025, grupo, fill=list(Observacoes=0)) |>
+  pivot_wider(names_from=grupo, values_from=Observacoes) |> arrange(Ano)
+knitr::kable(tabela1, caption="Tabela 1 — Composição da amostra")
+```
+
+```{r}
+readr::write_excel_csv2(tabela1, "tabela1_composicao_amostra.csv")
+```
+
+## Tabela 2 — Características médias dos trabalhadores
+
+```{r}
+tabela2 <- base_analitica |> group_by(grupo) |>
+  summarise(Observacoes=n(),
+    `Idade média`=weighted.mean(idade,peso,na.rm=TRUE),
+    `Jornada semanal média`=weighted.mean(horas_semanais,peso,na.rm=TRUE),
+    `Rendimento-hora médio`=weighted.mean(rendimento_hora,peso,na.rm=TRUE), .groups="drop") |>
+  mutate(across(where(is.numeric), ~round(.x,2)))
+knitr::kable(tabela2, caption="Tabela 2 — Características médias dos trabalhadores")
+```
+
+```{r}
+readr::write_excel_csv2(tabela2, "tabela2_caracteristicas_medias.csv")
+```
+
+## Tabela 2A — Distribuição ponderada por nível de instrução
+
+```{r}
+tabela2a <- base_analitica |> mutate(escolaridade=escolaridade_fator) |>
+  group_by(grupo, escolaridade) |>
+  summarise(peso_categoria=sum(peso,na.rm=TRUE), .groups="drop") |>
+  group_by(grupo) |> mutate(Percentual=100*peso_categoria/sum(peso_categoria)) |>
+  ungroup() |> select(Grupo=grupo, `Nível de instrução`=escolaridade, `Percentual ponderado`=Percentual)
+knitr::kable(tabela2a, digits=2, caption="Tabela 2A — Distribuição ponderada por escolaridade")
+```
+
+```{r}
+readr::write_excel_csv2(tabela2a, "tabela2a_distribuicao_escolaridade.csv")
+```
+
+# 5. Diferenciais de rendimento
+
+## Tabela 3 — Rendimento-hora médio por grupo e ano
+
+```{r}
+rend_ano <- base_analitica |> group_by(Ano, grupo) |>
+  summarise(rendimento_hora_medio=weighted.mean(rendimento_hora,peso,na.rm=TRUE), .groups="drop")
+tabela3 <- rend_ano |> pivot_wider(names_from=grupo, values_from=rendimento_hora_medio) |>
+  arrange(Ano) |> mutate(across(where(is.numeric), ~round(.x,2)))
+knitr::kable(tabela3, caption="Tabela 3 — Rendimento-hora médio por grupo e ano (R$)")
+```
+
+```{r}
+readr::write_excel_csv2(tabela3, "tabela3_rendimento_hora_medio.csv")
+```
+
+> **Atenção (2020):** as amostras de 2020 são bem menores (ver Tabela 1) e os rendimentos oscilam mais; interprete as variações de 2020 com cautela.
+
+## Gráfico 1 — Evolução do rendimento-hora médio
+
+```{r}
+grafico1 <- rend_ano |> ggplot(aes(Ano,rendimento_hora_medio,color=grupo,group=grupo)) +
+  geom_line(linewidth=1) + geom_point(size=2) + scale_x_continuous(breaks=2019:2025) +
+  scale_y_continuous(labels=label_number(prefix="R$ ",decimal.mark=",",big.mark=".")) +
+  labs(title=NULL, x="Ano", y="Rendimento-hora real", color="Grupo",
+       caption=NULL) + theme_minimal()
+grafico1
+```
+
+```{r}
+ggsave("grafico1_evolucao_rendimento_hora.png",grafico1,width=9,height=5,dpi=300)
+```
+
+## Gráfico 2 — Diferencial percentual em relação aos homens brancos
+
+```{r}
+ref_ano <- rend_ano |> filter(grupo=="Homens brancos") |>
+  transmute(Ano, rendimento_referencia=rendimento_hora_medio)
+diferenciais <- rend_ano |> left_join(ref_ano,by="Ano") |>
+  mutate(diferencial_percentual=100*(rendimento_hora_medio/rendimento_referencia-1)) |>
+  filter(grupo!="Homens brancos")
+grafico2 <- diferenciais |> ggplot(aes(Ano,diferencial_percentual,color=grupo,group=grupo)) +
+  geom_hline(yintercept=0,linetype="dashed",color="gray45") + geom_line(linewidth=1) +
+  geom_point(size=2) + scale_x_continuous(breaks=2019:2025) +
+  scale_y_continuous(labels=label_number(suffix="%",decimal.mark=",")) +
+  labs(title=NULL,x="Ano",
+       y="Diferencial percentual",color="Grupo",
+       caption=NULL) + theme_minimal()
+grafico2
+```
+
+```{r}
+ggsave("grafico2_diferencial_percentual.png",grafico2,width=9,height=5,dpi=300)
+```
+
+# 6. Composição do setor de serviços
+
+## Tabela 6 — Distribuição ponderada por atividade dentro de cada grupo
+
+```{r}
+tabela6 <- base_analitica |> group_by(grupo,atividade) |>
+  summarise(peso_atividade=sum(peso,na.rm=TRUE),.groups="drop") |>
+  group_by(grupo) |> mutate(Percentual=100*peso_atividade/sum(peso_atividade)) |>
+  ungroup() |> select(Atividade=atividade,Grupo=grupo,Percentual)
+knitr::kable(tabela6,digits=2,caption="Tabela 6 — Distribuição por atividade e grupo")
+```
+
+```{r}
+readr::write_excel_csv2(tabela6,"tabela6_distribuicao_atividade.csv")
+```
+
+## Tabela 6A — Composição de cada atividade por grupo
+
+Os percentuais desta tabela são calculados com os pesos amostrais **dentro de cada atividade**; cada linha deve somar aproximadamente 100%, salvo diferenças mínimas de arredondamento. A Tabela 6 mostra a distribuição de cada grupo entre as atividades; a Tabela 6A mostra a composição de cada atividade pelos quatro grupos.
+
+```{r}
+tabela6a <- base_analitica |>
+  group_by(atividade, grupo) |>
+  summarise(peso_grupo=sum(peso, na.rm=TRUE), .groups="drop") |>
+  group_by(atividade) |>
+  mutate(Percentual=100*peso_grupo/sum(peso_grupo)) |>
+  ungroup() |>
+  select(Atividade=atividade, Grupo=grupo, Percentual) |>
+  mutate(Grupo=factor(Grupo, levels=c("Homens brancos","Homens negros",
+                                      "Mulheres brancas","Mulheres negras"))) |>
+  arrange(Atividade, Grupo)
+```
+
+```{r}
+tabela6a_larga <- tabela6a |>
+  mutate(Grupo=as.character(Grupo)) |>
+  pivot_wider(names_from=Grupo, values_from=Percentual, values_fill=0) |>
+  mutate(Total=rowSums(across(where(is.numeric)))) 
+knitr::kable(tabela6a_larga, digits=2,
+             caption="Tabela 6A — Composição por atividade (cada linha soma 100%)")
+readr::write_excel_csv2(tabela6a_larga, "tabela6a_composicao_por_atividade.csv")
+```
+
+## Tabela 7 — Participação de mulheres e homens por atividade
+
+```{r}
+tabela7 <- base_analitica |> group_by(atividade,sexo) |>
+  summarise(peso_total=sum(peso,na.rm=TRUE),.groups="drop") |>
+  group_by(atividade) |> mutate(percentual=100*peso_total/sum(peso_total)) |>
+  ungroup() |> select(atividade,sexo,percentual) |>
+  pivot_wider(names_from=sexo,values_from=percentual,values_fill=0) |>
+  rename(`% mulheres`=Mulher,`% homens`=Homem)
+knitr::kable(tabela7,digits=2,caption="Tabela 7 — Participação por sexo dentro de cada atividade")
+```
+
+```{r}
+readr::write_excel_csv2(tabela7,"tabela7_participacao_sexo_atividade.csv")
+```
+
+## Tabela 8 — Rendimento-hora médio por atividade e grupo
+
+```{r}
+ref_atividade <- base_analitica |> filter(grupo=="Homens brancos") |> group_by(atividade) |>
+  summarise(referencia=weighted.mean(rendimento_hora,peso,na.rm=TRUE),.groups="drop")
+tabela8 <- base_analitica |> group_by(atividade,grupo) |>
+  summarise(rendimento_hora_medio=weighted.mean(rendimento_hora,peso,na.rm=TRUE),.groups="drop") |>
+  left_join(ref_atividade,by="atividade") |>
+  mutate(diferencial_percentual=100*(rendimento_hora_medio/referencia-1))
+knitr::kable(tabela8,digits=2,caption="Tabela 8 — Rendimento-hora por atividade e grupo")
+```
+
+```{r}
+readr::write_excel_csv2(tabela8,"tabela8_rendimento_por_atividade.csv")
+```
+
+## Tabela 8A — Rendimento-hora por grupamento ocupacional (saída gerada pelo R)
+
+A tabela é gerada diretamente da base analítica. O `n` apresentado é o número **não ponderado** de observações válidas para rendimento-hora e peso em cada célula. O critério operacional de 30 observações é aplicado por célula; códigos com células abaixo do limite permanecem visíveis, com a média marcada como `n.d.`. Assim, a tabela não elimina silenciosamente códigos ocupacionais. Os códigos devem ser substituídos pelos rótulos oficiais somente após conferência do dicionário da variável `VD4011`.
+
+```{r tabela8a, results='asis'}
+## Dentro de um bloco if(), o kable() só aparece no relatório se for impresso explicitamente;
+## por isso cada tabela usa print() e o chunk usa results='asis'.
+if ("grupamento_ocupacional" %in% names(base_analitica)) {
+  grupos_ordem <- c("Homens brancos", "Homens negros", "Mulheres brancas", "Mulheres negras")
+  tabela8a <- base_analitica |>
+    mutate(grupamento_ocupacional=as.character(grupamento_ocupacional),
+           grupo=as.character(grupo)) |>
+    filter(!is.na(grupamento_ocupacional), nzchar(grupamento_ocupacional),
+           grupo %in% grupos_ordem) |>
+    group_by(grupamento_ocupacional, grupo) |>
+    summarise(
+      n=sum(is.finite(rendimento_hora) & is.finite(peso) & peso > 0),
+      rendimento_hora_medio={
+        ok <- is.finite(rendimento_hora) & is.finite(peso) & peso > 0
+        if (sum(ok) >= 30) weighted.mean(rendimento_hora[ok], peso[ok]) else NA_real_
+      },
+      .groups="drop"
+    ) |>
+    complete(grupamento_ocupacional, grupo=grupos_ordem,
+             fill=list(n=0L, rendimento_hora_medio=NA_real_)) |>
+    group_by(grupamento_ocupacional) |>
+    mutate(
+      referencia=rendimento_hora_medio[grupo=="Homens brancos"][1],
+      diferencial_percentual=100*(rendimento_hora_medio/referencia-1),
+      atende_criterio=all(n >= 30)
+    ) |>
+    ungroup() |>
+    arrange(grupamento_ocupacional, factor(grupo, levels=grupos_ordem))
+
+  tabela8a_apresentacao <- tabela8a |>
+    mutate(
+      rendimento=if_else(is.na(rendimento_hora_medio), "n.d.",
+        paste0("R$ ", formatC(rendimento_hora_medio, format="f", digits=2, decimal.mark=","),
+          if_else(grupo=="Homens brancos", "",
+            if_else(is.na(diferencial_percentual), " (diferencial n.d.)",
+              paste0(" (", if_else(diferencial_percentual>0, "+", ""),
+                formatC(diferencial_percentual, format="f", digits=1, decimal.mark=","), "%)"))))),
+      celula=paste0("n=", n, "; ", rendimento)
+    ) |>
+    select(Grupamento=grupamento_ocupacional, Grupo=grupo, `n e rendimento`=celula) |>
+    pivot_wider(names_from=Grupo, values_from=`n e rendimento`)
+
+  print(knitr::kable(tabela8a_apresentacao,
+    caption="Tabela 8A — Rendimento-hora médio por grupamento ocupacional, com n por grupo"))
+  cat("\n\n")
+  readr::write_excel_csv2(tabela8a, "tabela8a_rendimento_por_grupamento_longo.csv")
+  readr::write_excel_csv2(tabela8a_apresentacao, "tabela8a_rendimento_por_grupamento.csv")
+
+  diagnostico_8a <- tabela8a |>
+    group_by(grupamento_ocupacional) |>
+    summarise(
+      n_homens_brancos=n[grupo=="Homens brancos"][1],
+      n_homens_negros=n[grupo=="Homens negros"][1],
+      n_mulheres_brancas=n[grupo=="Mulheres brancas"][1],
+      n_mulheres_negras=n[grupo=="Mulheres negras"][1],
+      todas_celulas_com_30=all(n >= 30),
+      .groups="drop"
+    )
+  print(knitr::kable(diagnostico_8a,
+    caption="Diagnóstico da Tabela 8A — tamanhos amostrais e critério de 30 observações"))
+  cat("\n\n")
+  readr::write_excel_csv2(diagnostico_8a, "diagnostico_tabela8a_n.csv")
+} else {
+  cat("Tabela 8A pendente: a variável VD4011/grupamento_ocupacional não está disponível na base analítica.\n")
+}
+```
+
+**Nota de interpretação:** os diferenciais são descritivos e calculados em relação aos homens brancos do mesmo código ocupacional. `n.d.` indica que a média não foi apresentada por insuficiência de observações válidas conforme o critério operacional de 30; não significa rendimento igual a zero. A comparação dentro de grupamentos amplos não equivale à comparação entre pessoas no mesmo cargo. Antes de interpretar os códigos, conferir os rótulos oficiais de `VD4011` no dicionário da edição usada. O critério de 30 observações não substitui erros-padrão ou intervalos de confiança.
+
+
+**Tabela 16 (Tabela 10 do Capítulo 4).** Compara mulheres brancas e negras com ensino superior completo com homens brancos com ensino médio completo, por atividade e grupamento ocupacional (VD4011). Os sete anos (2019–2025) são agregados, as médias são ponderadas por V1028 e só entram combinações com ao menos 30 observações não ponderadas em cada um dos três grupos. Não há intervalos de confiança.
+
+```{r tabela16-escolaridade-comparada}
+
+# Tabela 16 – Mulheres com superior completo x homens brancos com médio completo
+
+comparacao_escolaridade <- base_analitica |>
+  filter(
+    escolaridade_fator %in% c("Médio completo", "Superior completo"),
+    !is.na(grupamento_ocupacional),
+    !is.na(atividade)
+  ) |>
+  mutate(
+    categoria_comparacao = case_when(
+      grupo == "Homens brancos" &
+        escolaridade_fator == "Médio completo" ~
+        "HB_medio",
+
+      grupo == "Mulheres brancas" &
+        escolaridade_fator == "Superior completo" ~
+        "MB_superior",
+
+      grupo == "Mulheres negras" &
+        escolaridade_fator == "Superior completo" ~
+        "MN_superior",
+
+      TRUE ~ NA_character_
+    )
+  ) |>
+  filter(!is.na(categoria_comparacao))
+
+tabela16 <- comparacao_escolaridade |>
+  group_by(atividade, grupamento_ocupacional, categoria_comparacao) |>
+  summarise(
+    n = n(),
+    rendimento_hora_medio = weighted.mean(
+      rendimento_hora,
+      peso,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) |>
+  pivot_wider(
+    names_from = categoria_comparacao,
+    values_from = c(n, rendimento_hora_medio)
+  ) |>
+  mutate(
+    dif_mulher_branca = 100 * (
+      rendimento_hora_medio_MB_superior /
+        rendimento_hora_medio_HB_medio - 1
+    ),
+    dif_mulher_negra = 100 * (
+      rendimento_hora_medio_MN_superior /
+        rendimento_hora_medio_HB_medio - 1
+    )
+  ) |>
+  filter(
+    n_HB_medio >= 30,
+    n_MB_superior >= 30,
+    n_MN_superior >= 30
+  ) |>
+  arrange(atividade, grupamento_ocupacional)
+
+knitr::kable(
+  tabela16,
+  digits = 2,
+  caption = paste0(
+    "Tabela 16 – Rendimento-hora de mulheres com superior completo ",
+    "em relação a homens brancos com médio completo"
+  )
+)
+
+readr::write_excel_csv2(
+  tabela16,
+  "tabela16_escolaridade_comparada.csv"
+)
+```
+
+## Gráficos 4, 5 e 6 — Atividades econômicas
+
+```{r}
+grafico4 <- tabela6 |> ggplot(aes(x=reorder(str_wrap(Atividade,38),Percentual),y=Percentual,fill=Grupo)) +
+  geom_col(position="dodge") + coord_flip() +
+  scale_y_continuous(labels=label_number(suffix="%",decimal.mark=",")) +
+  labs(title=NULL,x="Atividade",y="Participação dentro do grupo",fill="Grupo") +
+  theme_minimal(base_size=10)
+grafico4
+```
+
+```{r}
+ggsave("grafico4_distribuicao_atividade.png",grafico4,width=10,height=6,dpi=300)
+
+grafico5 <- tabela7 |> ggplot(aes(x=reorder(str_wrap(atividade,38),`% mulheres`),y=`% mulheres`)) +
+  geom_col() + coord_flip() + scale_y_continuous(labels=label_number(suffix="%",decimal.mark=",")) +
+  labs(title=NULL,x="Atividade",y="Percentual de mulheres") +
+  theme_minimal(base_size=10)
+grafico5
+```
+
+```{r}
+ggsave("grafico5_participacao_mulheres.png",grafico5,width=10,height=6,dpi=300)
+
+grafico6 <- tabela8 |> ggplot(aes(x=reorder(str_wrap(atividade,38),rendimento_hora_medio),y=rendimento_hora_medio,color=grupo)) +
+  geom_point(position=position_dodge(width=.5),size=3.2) + coord_flip() +
+  scale_y_continuous(labels=label_number(prefix="R$ ",decimal.mark=",",big.mark=".")) +
+  labs(title=NULL,x="Atividade",y="Rendimento-hora real",color="Grupo") +
+  theme_minimal(base_size=10)
+grafico6
+```
+
+```{r}
+ggsave("grafico6_rendimento_por_atividade.png",grafico6,width=10,height=6,dpi=300)
+```
+
+
+# 6A. Regressão salarial complementar
+
+A regressão estima associações condicionais entre escolaridade, gênero, raça/cor e logaritmo do rendimento-hora real. São estimados dois modelos agrupando os anos de 2019 a 2025 e incluindo efeitos fixos de ano. O modelo Base controla por escolaridade, idade e idade ao quadrado; o modelo Ampliado acrescenta atividade econômica e, quando disponíveis, posição na ocupação e grupamento ocupacional. Incluem-se interações entre gênero e escolaridade e entre gênero e raça/cor para permitir que as associações variem entre grupos. Os modelos usam V1028 para as estimativas pontuais. O suplemento de inferência acrescenta intervalos aproximados por UPA/estrato para M5 e réplicas calibradas para as decomposições anuais. Não se fazem alegações causais.
+
+
+```{r diagnostico-formalidade}
+cat("VD4009 disponível:", "VD4009" %in% names(base_filtrada), "\n")
+cat("VD4011 disponível:", "VD4011" %in% names(base_filtrada), "\n")
+cat("VD4002 disponível:", "VD4002" %in% names(base_filtrada), "\n")
+
+if ("VD4009" %in% names(base_filtrada)) {
+  cat("\nCategorias de VD4009:\n")
+  print(
+    base_filtrada |>
+      dplyr::count(
+        categoria = haven::as_factor(VD4009),
+        sort = TRUE
+      )
+  )
+}
+
+if ("VD4002" %in% names(base_filtrada)) {
+  cat("\nCategorias de VD4002:\n")
+  print(
+    base_filtrada |>
+      dplyr::count(VD4002, sort = TRUE)
+  )
+}
+
+if ("VD4011" %in% names(base_filtrada)) {
+  cat("\nCategorias de VD4011:\n")
+  print(
+    base_filtrada |>
+      dplyr::count(
+        categoria = haven::as_factor(VD4011),
+        sort = TRUE
+      )
+  )
+}
+```
+
+
+```{r regressao-salarial}
+# Especificações M1 a M6, todas estimadas na mesma amostra.
+
+base_reg <- base_analitica |>
+  mutate(
+    Ano_fator = factor(Ano),
+    sexo = factor(sexo, levels = c("Homem", "Mulher")),
+    cor_raca = factor(cor_raca, levels = c("Branca", "Negra")),
+    escolaridade_fator = droplevels(factor(escolaridade_fator)),
+    # V1023: 1 capital; 2 resto da RM; 4 resto da UF.
+    # Indicadoras derivadas de V1023 (tipo_area_oficial); não dependem de Capital/RM_RIDE.
+    capital_bin = as.integer(tipo_area_oficial == 1L),
+    rm_bin = as.integer(tipo_area_oficial %in% c(1L, 2L)),
+    tipo_area = factor(tipo_area,
+      levels=c("Capital","RM de Curitiba, exceto capital","Resto do Paraná"))
+
+  ) |>
+  filter(!is.na(tipo_area))
+if (nrow(base_reg)!=nrow(base_analitica)) stop("Há V1023 sem classificação: investigue antes de excluir.")
+stopifnot(all(base_reg$capital_bin == as.integer(base_reg$tipo_area_oficial==1L)),
+          all(base_reg$rm_bin == as.integer(base_reg$tipo_area_oficial %in% c(1L,2L))))
+readr::write_excel_csv2(base_reg |> count(Ano,tipo_area), "diagnostico_geografia_R5.csv")
+
+# Diagnóstico: confere se os três níveis existem antes de rodar a regressão.
+cat("Distribuição de tipo_area:\n")
+print(table(base_reg$tipo_area, useNA = "ifany"))
+
+# Se o RDS tiver as variáveis geográficas antigas (Capital, RM_RIDE), confere a consistência com V1023;
+# o RDS gerado por este relatório não as contém e a conferência é dispensada.
+if (all(c("Capital","RM_RIDE") %in% names(base_reg))) {
+  stopifnot(all(base_reg$capital_bin == as.integer(!is.na(base_reg$Capital) & as.character(base_reg$Capital)=="41")),
+            all(base_reg$rm_bin == as.integer(!is.na(base_reg$RM_RIDE) & as.character(base_reg$RM_RIDE)=="41")))
+}
+cat("Distribuição de capital_bin:\n")
+print(table(base_reg$capital_bin, useNA = "ifany"))
+cat("Distribuição de rm_bin:\n")
+print(table(base_reg$rm_bin, useNA = "ifany"))
+
+if (nlevels(droplevels(base_reg$tipo_area)) < 2) {
+  stop("V1023 tem menos de dois níveis. Não omitir o controle geográfico silenciosamente.")
+}
+
+# Controles disponíveis no arquivo. Só entram se existirem na base.
+controles_disponiveis <- intersect(
+  c("atividade", "posicao_ocupacao", "grupamento_ocupacional"),
+  names(base_reg)
+)
+
+
+# Conjunto de modelos
+# Todos os modelos serão estimados na mesma amostra.
+
+termos_M1 <- c(
+  "escolaridade_fator * sexo",
+  "sexo * cor_raca",
+  "idade", "idade_sq", "Ano_fator"
+)
+
+termos_M2 <- unique(c(
+  termos_M1,
+  intersect("atividade", controles_disponiveis)
+))
+
+termos_M3 <- unique(c(
+  termos_M2,
+  intersect(
+    c("posicao_ocupacao", "grupamento_ocupacional"),
+    controles_disponiveis
+  )
+))
+
+termos_M4 <- unique(c(
+  "escolaridade_fator * sexo",
+  "escolaridade_fator * cor_raca",
+  "sexo * cor_raca",
+  "idade", "idade_sq", "Ano_fator",
+  controles_disponiveis
+))
+
+termos_M5 <- unique(c(
+  "escolaridade_fator * sexo * cor_raca",
+  "idade", "idade_sq", "Ano_fator",
+  if (nlevels(droplevels(base_reg$tipo_area)) >= 2) "tipo_area",
+  controles_disponiveis
+))
+
+# M6: escolaridade x atividade econômica.
+# Só será incluído se atividade existir na base.
+termos_M6 <- NULL
+
+if ("atividade" %in% controles_disponiveis) {
+  termos_M6 <- unique(c(
+    "escolaridade_fator * sexo",
+    "escolaridade_fator * cor_raca",
+    "sexo * cor_raca",
+    "escolaridade_fator * atividade",
+    "idade", "idade_sq", "Ano_fator",
+    controles_disponiveis
+  ))
+}
+
+modelos_termos <- list(
+  "M1 — Base" = termos_M1,
+  "M2 — + atividade" = termos_M2,
+  "M3 — + controles ocupacionais" = termos_M3,
+  "M4 — + interação escolaridade x raça" = termos_M4,
+  "M5 — interação tripla gênero x raça x escolaridade + tipo de área" = termos_M5
+)
+
+if (!is.null(termos_M6)) {
+  modelos_termos[["M6 — escolaridade x atividade"]] <- termos_M6
+}
+
+# Preparar amostra comum
+variaveis_modelos <- unique(c(
+  "ln_rendimento_hora", "peso", "Ano",
+  "sexo", "cor_raca", "escolaridade_fator",
+  "idade", "idade_sq", controles_disponiveis,
+  ".id_linha", "UPA", "Estrato", "V1023",
+  if (nlevels(droplevels(base_reg$tipo_area)) >= 2) "tipo_area"
+))
+
+dados_comuns <- base_reg |>
+  dplyr::select(dplyr::any_of(variaveis_modelos)) |>
+  dplyr::filter(
+    is.finite(ln_rendimento_hora),
+    is.finite(peso), peso > 0,
+    is.finite(idade), is.finite(idade_sq),
+    !is.na(Ano),
+    !is.na(sexo), !is.na(cor_raca),
+    !is.na(escolaridade_fator),
+    if (nlevels(droplevels(base_reg$tipo_area)) >= 2) !is.na(tipo_area) else TRUE
+  )
+
+for (v in controles_disponiveis) {
+  dados_comuns <- dados_comuns |>
+    dplyr::filter(!is.na(.data[[v]]))
+}
+
+if (nrow(dados_comuns) == 0) {
+  stop("A amostra comum ficou vazia. Verifique os dados ausentes.")
+}
+
+dados_comuns <- dados_comuns |>
+  dplyr::mutate(Ano_fator = factor(Ano))
+
+# Estimar modelos
+ajustados <- lapply(modelos_termos, function(termos) {
+  formula_modelo <- stats::as.formula(
+    paste("ln_rendimento_hora ~", paste(termos, collapse = " + "))
+  )
+
+  stats::lm(
+    formula_modelo,
+    data = dados_comuns,
+    weights = peso
+  )
+})
+
+# AIC/BIC de lm com pesos de expansão não são usados:
+# a interpretação gaussiana de pesos de precisão não representa o desenho PNAD.
+# A escolha do modelo usado na monografia NÃO é automática: pelos critérios teóricos
+# (a pergunta exige que o diferencial varie por nível de instrução, sexo e raça/cor,
+# o que depende da interação tripla entre escolaridade, sexo e raça), o modelo de análise é o M5.
+# M6 (escolaridade x atividade) é apenas exploratório.
+
+nome_m5 <- grep("^M5", names(ajustados), value = TRUE)
+stopifnot(length(nome_m5) == 1)
+modelo_m5 <- ajustados[[nome_m5]]
+
+coeficientes_m5 <- tibble::tibble(
+  Termo = names(stats::coef(modelo_m5)),
+  Coeficiente = unname(stats::coef(modelo_m5))
+)
+readr::write_excel_csv2(coeficientes_m5, "coeficientes_modelo_M5.csv")
+
+knitr::kable(
+  coeficientes_m5 |> dplyr::mutate(Coeficiente = round(Coeficiente, 4)),
+  caption = paste("Tabela B1 — Coeficientes do modelo", nome_m5,
+                  "(categoria de referência da escolaridade: sem instrução)")
+)
+
+## Coeficientes de escolaridade não estimados (NA) tornam os resultados abaixo incompletos.
+na_esc <- is.na(stats::coef(modelo_m5)) & grepl("escolaridade_fator", names(stats::coef(modelo_m5)))
+if (any(na_esc)) warning("Há coeficientes de escolaridade não estimados no M5: ",
+                         paste(names(stats::coef(modelo_m5))[na_esc], collapse = "; "))
+```
+
+**Como interpretar:** coeficientes positivos indicam associação com maior log-rendimento em relação à categoria de referência; coeficientes negativos indicam associação com menor log-rendimento, mantidas constantes as demais variáveis do modelo. Os coeficientes de categorias de escolaridade são relativos à categoria de referência definida pelo R. Para termos de interação, a interpretação depende conjuntamente dos coeficientes envolvidos. Não interpretar os coeficientes como efeitos causais. A tabela de coeficientes é descritiva; use os intervalos ajustados e as limitações explicitadas no suplemento de inferência, não os erros-padrão convencionais de lm.
+
+
+## Tabelas 19 e 20 — Diferenciais por nível de instrução e equivalência (modelo M5)
+
+Os valores abaixo são calculados a partir dos coeficientes do M5. Como atividade, posição, grupamento, tipo de área (Capital, Região metropolitana, Interior), idade e ano entram de forma aditiva e iguais para todos os grupos, eles se cancelam nas diferenças e os resultados dependem apenas de sexo, raça/cor, escolaridade e suas interações. São associações condicionais descritivas, descritivas; os intervalos condicionais de 95% estão no suplemento de validação. As razões exponenciadas correspondem à escala geométrica condicional, não à razão de médias aritméticas.
+
+```{r tabelas19-20}
+b5 <- stats::coef(modelo_m5)
+# Não imputar zero a coeficientes não identificados.
+# Os contrastes são construídos por model.matrix e testados quanto à estimabilidade.
+niveis_m5 <- levels(dados_comuns$escolaridade_fator)
+matriz_nova <- function(modelo, novos) {
+  model.matrix(delete.response(terms(modelo)), novos,
+               contrasts.arg=modelo$contrasts, xlev=modelo$xlevels)
+}
+contraste_estimavel <- function(modelo, L, tolerancia=1e-7) {
+  a <- stats::alias(modelo)$Complete
+  if (is.null(a)) return(TRUE)
+  erro <- L[rownames(a)] - as.vector(as.matrix(a) %*% L[colnames(a)])
+  all(is.finite(erro)) && max(abs(erro)) < tolerancia
+}
+nova_linha <- function(nivel, mulher, negra) {
+  nd <- dados_comuns[1,,drop=FALSE]
+  nd$escolaridade_fator <- factor(nivel, levels=modelo_m5$xlevels$escolaridade_fator)
+  nd$sexo <- factor(if (mulher) "Mulher" else "Homem", levels=modelo_m5$xlevels$sexo)
+  nd$cor_raca <- factor(if (negra) "Negra" else "Branca", levels=modelo_m5$xlevels$cor_raca)
+  nd
+}
+L_nivel <- function(nivel, mulher, negra, nivel_ref=niveis_m5[1],
+                    mulher_ref=FALSE, negra_ref=FALSE) {
+  as.vector(matriz_nova(modelo_m5,nova_linha(nivel,mulher,negra)) -
+              matriz_nova(modelo_m5,nova_linha(nivel_ref,mulher_ref,negra_ref))) |>
+    setNames(names(coef(modelo_m5)))
+}
+pred_nivel <- function(nivel, mulher, negra) {
+  L <- L_nivel(nivel,mulher,negra)
+  if (!contraste_estimavel(modelo_m5,L)) return(NA_real_)
+  ok <- !is.na(coef(modelo_m5))
+  sum(L[ok]*coef(modelo_m5)[ok])
+}
+aliases <- stats::alias(modelo_m5)$Complete
+if (!is.null(aliases)) {
+  write.csv(as.matrix(aliases),"dependencias_lineares_M5.csv")
+  cat("Dependências lineares identificadas; coeficientes redundantes não recebem interpretação isolada.\n")
+  print(aliases)
+}
+
+grupos_spec <- tibble::tibble(
+  grupo = c("Homens brancos", "Homens negros", "Mulheres brancas", "Mulheres negras"),
+  mulher = c(FALSE, FALSE, TRUE, TRUE),
+  negra = c(FALSE, TRUE, FALSE, TRUE)
+)
+
+grade <- tidyr::expand_grid(nivel = niveis_m5, grupos_spec) |>
+  dplyr::mutate(
+    pred = purrr::pmap_dbl(list(nivel, mulher, negra), pred_nivel),
+    pred_hb_mesmo_nivel = purrr::map_dbl(nivel, ~ pred_nivel(.x, FALSE, FALSE)),
+    pred_hb_medio = pred_nivel("Médio completo", FALSE, FALSE),
+    dif_mesmo_nivel_pct = 100 * (exp(pred - pred_hb_mesmo_nivel) - 1),
+    rel_hb_medio_pct = 100 * (exp(pred - pred_hb_medio) - 1)
+  )
+
+tabela19 <- grade |>
+  dplyr::filter(grupo != "Homens brancos") |>
+  dplyr::select(`Nível de instrução` = nivel, grupo, dif_mesmo_nivel_pct) |>
+  tidyr::pivot_wider(names_from = grupo, values_from = dif_mesmo_nivel_pct)
+knitr::kable(tabela19, digits = 1,
+  caption = "Tabela 19 — Diferencial em relação aos homens brancos do mesmo nível de instrução, modelo M5 (%)")
+readr::write_excel_csv2(tabela19, "tabela19_diferencial_por_nivel_M5.csv")
+
+tabela20 <- grade |>
+  dplyr::select(`Nível de instrução` = nivel, grupo, rel_hb_medio_pct) |>
+  tidyr::pivot_wider(names_from = grupo, values_from = rel_hb_medio_pct)
+knitr::kable(tabela20, digits = 1,
+  caption = "Tabela 20 — Diferencial na escala geométrica condicional em relação ao homem branco com médio completo, M5 (%)")
+readr::write_excel_csv2(tabela20, "tabela20_equivalencia_M5.csv")
+
+retorno_superior <- grupos_spec |>
+  dplyr::mutate(
+    retorno_superior_vs_medio_pct = 100 * (exp(
+      purrr::pmap_dbl(list("Superior completo", mulher, negra), pred_nivel) -
+      purrr::pmap_dbl(list("Médio completo", mulher, negra), pred_nivel)) - 1)
+  ) |>
+  dplyr::select(Grupo = grupo, retorno_superior_vs_medio_pct)
+knitr::kable(retorno_superior, digits = 1,
+  caption = "Retorno do superior completo em relação ao médio completo, por grupo, modelo M5 (%)")
+readr::write_excel_csv2(retorno_superior, "retorno_superior_vs_medio_M5.csv")
+```
+
+# 7. Decomposição de Oaxaca–Blinder
+
+## Quadro 3 — Interpretação dos componentes
+
+```{r}
+quadro3 <- tibble(
+  Componente=c("Diferencial total","Explicado","Não explicado","Interação"),
+  Significado=c("Diferença média do log do rendimento-hora entre grupo comparado e referência",
+    "Parcela associada às diferenças nas características observáveis",
+    "Diferenças de coeficientes e fatores omitidos/não observados",
+    "Termo conjunto de diferenças de características e coeficientes"),
+  Interpretacao=c("Negativo: rendimento médio inferior no grupo comparado",
+    "Pode reduzir ou ampliar o hiato","Não é prova direta de discriminação","Pode ampliar ou reduzir o hiato"))
+knitr::kable(quadro3,caption="Quadro 3 — Interpretação da decomposição")
+```
+
+## 7.1 Especificação dos modelos
+
+- Base: escolaridade categórica (sete níveis), idade e idade ao quadrado.
+- Ampliado: modelo Base, atividade econômica e, quando disponíveis, posição na ocupação (VD4009) e grupamento ocupacional (VD4011). Confirme os códigos e conceitos no dicionário da PNAD.
+- Referência: homens brancos. Comparações: homens negros, mulheres brancas e mulheres negras.
+- Desfecho: logaritmo do rendimento-hora real.
+- Pesos: estimativas pontuais por V1028; o suplemento de inferência usa os 200 pesos replicados calibrados para a incerteza anual, condicional ao suporte e ao corte.
+
+## 7.2 Função de decomposição
+
+```{r}
+rodar_oaxaca <- function(dados, ano, grupo_comparado, modelo=c("Base","Ampliado")) {
+  modelo <- match.arg(modelo)
+  controles <- if (modelo=="Ampliado") intersect(c("atividade","posicao_ocupacao","grupamento_ocupacional"),names(dados)) else character()
+  vars <- unique(c("Ano","ln_rendimento_hora","grupo","escolaridade_fator","idade","idade_sq","peso",controles))
+  d <- dados |> filter(Ano==ano,as.character(grupo)%in%c("Homens brancos",grupo_comparado)) |>
+    select(all_of(vars)) |> filter(is.finite(ln_rendimento_hora),is.finite(idade),
+      is.finite(idade_sq),is.finite(peso),peso>0,!is.na(escolaridade_fator),!is.na(grupo))
+  N_inicial <- nrow(d)
+  for (v in controles) d <- d |> filter(!is.na(.data[[v]]))
+  N_completos <- nrow(d)
+  if (sum(as.character(d$grupo)=="Homens brancos")<30 ||
+      sum(as.character(d$grupo)==grupo_comparado)<30) stop("Menos de 30 observações em um grupo.")
+  fatores <- intersect(c("escolaridade_fator",controles),names(d))
+  for (v in fatores) {
+    d[[v]] <- as.character(d[[v]])
+    comuns <- intersect(unique(d[[v]][as.character(d$grupo)=="Homens brancos"]),
+                        unique(d[[v]][as.character(d$grupo)==grupo_comparado]))
+    d <- d |> filter(.data[[v]] %in% comuns)
+    d[[v]] <- factor(d[[v]])
+  }
+  ## Categoria de referência da escolaridade: Médio completo (não altera os totais explicado/não explicado)
+  if ("Médio completo" %in% levels(d$escolaridade_fator))
+    d$escolaridade_fator <- relevel(d$escolaridade_fator, ref="Médio completo")
+  termos <- c("idade","idade_sq","escolaridade_fator",controles)
+  X <- model.matrix(as.formula(paste("~",paste(termos,collapse="+"))),data=d)
+  varia <- vapply(seq_len(ncol(X)),function(j) j==1 || (is.finite(sd(X[,j])) && sd(X[,j])>0),logical(1))
+  X <- X[,varia,drop=FALSE]
+  q <- qr(X); X <- X[,q$pivot[seq_len(q$rank)],drop=FALSE]
+  ref <- as.character(d$grupo)=="Homens brancos"; cmp <- as.character(d$grupo)==grupo_comparado
+  if (sum(ref)<30 || sum(cmp)<30) stop("Amostra insuficiente após harmonização.")
+  Xr <- X[ref,,drop=FALSE]; Xc <- X[cmp,,drop=FALSE]
+  yr <- d$ln_rendimento_hora[ref]; yc <- d$ln_rendimento_hora[cmp]
+  wr <- d$peso[ref]; wc <- d$peso[cmp]
+  fit_r <- lm.wfit(Xr,yr,wr); fit_c <- lm.wfit(Xc,yc,wc)
+  br <- fit_r$coefficients; bc <- fit_c$coefficients
+  if (fit_r$rank < ncol(Xr) || fit_c$rank < ncol(Xc) || any(!is.finite(br)) || any(!is.finite(bc))) stop("Modelo singular ou coeficientes não estimáveis após harmonização.")
+  mx <- function(xx,ww) colSums(xx*ww)/sum(ww)
+  xr <- mx(Xr,wr); xc <- mx(Xc,wc)
+  total <- weighted.mean(yc,wc)-weighted.mean(yr,wr)
+  explicado <- sum((xc-xr)*br)
+  nao_explicado <- sum(xr*(bc-br))
+  interacao <- sum((xc-xr)*(bc-br))
+  ## Contribuição de cada bloco de variáveis ao componente EXPLICADO.
+  ## (O total por bloco do explicado não depende da categoria omitida; o detalhamento do
+  ## não explicado por bloco depende dela e, por isso, não é reportado.)
+  cn <- colnames(X)
+  bloco <- dplyr::case_when(
+    cn=="(Intercept)" ~ "Intercepto",
+    grepl("^escolaridade_fator",cn) ~ "Escolaridade",
+    cn %in% c("idade","idade_sq") ~ "Idade",
+    grepl("^atividade",cn) ~ "Atividade",
+    grepl("^posicao_ocupacao",cn) ~ "Posicao",
+    grepl("^grupamento_ocupacional",cn) ~ "Grupamento",
+    TRUE ~ "Outros")
+  contrib <- (xc-xr)*br
+  soma_bloco <- function(b) if (any(bloco==b)) sum(contrib[bloco==b]) else NA_real_
+  ## Coeficientes das categorias de escolaridade, relativos a "Médio completo".
+  ## São diferenças de log-rendimento condicionais ao modelo, não efeitos causais.
+  coef_esc <- function(b, nome) {
+    termo <- paste0("escolaridade_fator", nome)
+    if (termo %in% names(b)) unname(b[termo]) else NA_real_
+  }
+  coeficientes_esc <- list()
+  for (nivel in setdiff(rotulos_esc, "Médio completo")) {
+    chave <- make.names(nivel)
+    coeficientes_esc[[paste0("Coef_ref_", chave)]] <- coef_esc(br, nivel)
+    coeficientes_esc[[paste0("Coef_cmp_", chave)]] <- coef_esc(bc, nivel)
+  }
+  resultado <- tibble(Ano=ano,Modelo=modelo,Comparacao=paste(grupo_comparado,"menos homens brancos"),
+    Diferencial_total=total,Explicado=explicado,Nao_explicado=nao_explicado,
+    Interacao=interacao,
+    Exp_escolaridade=soma_bloco("Escolaridade"),Exp_idade=soma_bloco("Idade"),
+    Exp_atividade=soma_bloco("Atividade"),Exp_posicao=soma_bloco("Posicao"),
+    Exp_grupamento=soma_bloco("Grupamento"),
+    N_referencia=sum(ref),N_comparado=sum(cmp),
+    N_inicial=N_inicial,N_completos=N_completos,N_suporte=nrow(d),
+    Exclusoes_suporte=N_completos-nrow(d),
+    Erro_soma=total-explicado-nao_explicado-interacao,Status="OK",Erro=NA_character_)
+  dplyr::bind_cols(resultado, tibble::as_tibble(coeficientes_esc))
+}
+```
+
+## 7.3 Estimação por ano, grupo e modelo
+
+```{r}
+anos <- 2019:2025
+grupos_cmp <- c("Homens negros","Mulheres brancas","Mulheres negras")
+modelos <- c("Base","Ampliado")
+comb <- tidyr::expand_grid(Ano=anos,grupo_comparado=grupos_cmp,Modelo=modelos)
+
+resultados_oaxaca <- purrr::pmap_dfr(comb,function(Ano,grupo_comparado,Modelo) {
+  tryCatch(rodar_oaxaca(base_analitica,Ano,grupo_comparado,Modelo),
+    error=function(e) tibble(Ano=Ano,Modelo=Modelo,
+      Comparacao=paste(grupo_comparado,"menos homens brancos"),
+      Diferencial_total=NA_real_,Explicado=NA_real_,Nao_explicado=NA_real_,Interacao=NA_real_,
+      N_referencia=NA_integer_,N_comparado=NA_integer_,Erro_soma=NA_real_,Status="ERRO",Erro=conditionMessage(e)))
+})
+knitr::kable(resultados_oaxaca |> select(Ano,Modelo,Comparacao,Status,Erro),
+  caption="Diagnóstico de estimação das decomposições")
+```
+
+```{r}
+erros_oaxaca <- resultados_oaxaca |> filter(Status!="OK")
+if (nrow(erros_oaxaca)) warning("Há decomposições com erro; veja a tabela de diagnóstico.")
+```
+
+## Tabela 4 — Decomposição geral
+
+Média simples dos componentes anuais estimados com sucesso; não representa uma decomposição única da amostra agrupada.
+
+```{r}
+tabela4 <- resultados_oaxaca |> filter(Status=="OK") |> group_by(Modelo,Comparacao) |>
+  summarise(Anos_estimados=n_distinct(Ano),Diferencial_total=mean(Diferencial_total),
+    Explicado=mean(Explicado),Nao_explicado=mean(Nao_explicado),Interacao=mean(Interacao),.groups="drop") |>
+  mutate(`Diferencial percentual equivalente`=100*(exp(Diferencial_total)-1))
+knitr::kable(tabela4,digits=4,caption="Tabela 4 — Decomposição geral de Oaxaca–Blinder (log; coluna % = 100·(exp(dif.)−1))")
+```
+
+```{r}
+readr::write_excel_csv2(tabela4,"tabela4_oaxaca_geral.csv")
+```
+
+## Tabela 4B — Contribuição dos blocos de variáveis ao componente explicado
+
+```{r}
+if (!"Exp_escolaridade" %in% names(resultados_oaxaca)) stop("A decomposição não contém Exp_escolaridade; confira a função rodar_oaxaca antes de gerar a Tabela 4B.")
+safe_mean <- function(x) if (all(is.na(x))) NA_real_ else mean(x, na.rm=TRUE)
+tabela4b <- resultados_oaxaca |> filter(Status=="OK") |> group_by(Modelo,Comparacao) |>
+  summarise(Anos_estimados=n_distinct(Ano),
+    Diferencial_total=safe_mean(Diferencial_total),
+    Explicado=safe_mean(Explicado),
+    across(starts_with("Exp_"), safe_mean), .groups="drop") |>
+  mutate(
+    `Escolaridade / explicado (%)`=if_else(abs(Explicado)>1e-8,
+      100*Exp_escolaridade/Explicado, NA_real_),
+    `Escolaridade / diferencial total (%)`=if_else(abs(Diferencial_total)>1e-8,
+      100*Exp_escolaridade/Diferencial_total, NA_real_)
+  )
+knitr::kable(tabela4b,digits=4,caption="Tabela 4B — Contribuição dos blocos ao componente explicado, média dos anos estimados (2019–2025)")
+readr::write_excel_csv2(tabela4b,"tabela4b_blocos_explicado.csv")
+```
+
+A contribuição da escolaridade deve ser interpretada pelo sinal e pela magnitude de `Exp_escolaridade`. Quando esse componente é negativo na comparação com homens brancos, a diferença na distribuição dos níveis de instrução contribui para ampliar o diferencial desfavorável ao grupo comparado, nesta parametrização. As duas colunas percentuais usam denominadores diferentes — componente explicado e diferencial total — e não devem ser tratadas como equivalentes. A Tabela 2A mostra a distribuição educacional observada; ela não autoriza pressupor que as mulheres da amostra tenham escolaridade maior.
+
+## Tabela 4A — Participação percentual dos componentes
+
+Percentuais devem ser interpretados com cuidado quando o diferencial total é próximo de zero ou componentes têm sinais opostos.
+
+```{r}
+tabela4a <- tabela4 |> mutate(
+  `% explicado`=if_else(abs(Diferencial_total)>1e-8,100*Explicado/Diferencial_total,NA_real_),
+  `% não explicado`=if_else(abs(Diferencial_total)>1e-8,100*Nao_explicado/Diferencial_total,NA_real_),
+  `% interação`=if_else(abs(Diferencial_total)>1e-8,100*Interacao/Diferencial_total,NA_real_))
+knitr::kable(tabela4a,digits=2,caption="Tabela 4A — Participação percentual dos componentes")
+```
+
+```{r}
+readr::write_excel_csv2(tabela4a,"tabela4a_percentuais_oaxaca.csv")
+```
+
+## Tabela 5 — Decomposição por ano
+
+```{r}
+tabela5 <- resultados_oaxaca |> select(Ano,Modelo,Comparacao,Diferencial_total,Explicado,
+  Nao_explicado,Interacao,N_referencia,N_comparado,Erro_soma,Status,Erro) |> arrange(Ano,Modelo,Comparacao)
+knitr::kable(tabela5,digits=4,caption="Tabela 5 — Decomposição por ano")
+```
+
+```{r}
+readr::write_excel_csv2(tabela5,"tabela5_oaxaca_por_ano.csv")
+```
+
+## Decomposição por período da pandemia (Tabela 15 da monografia)
+
+Pré-pandemia: 2019. Durante a pandemia: 2020 e 2021. Pós-fase aguda: 2022 a 2025. Os componentes são médias simples das decomposições anuais de cada período, com igual peso para cada ano; o diferencial percentual é 100 × [exp(diferencial médio em log) − 1]. A divisão é descritiva e não identifica efeito causal da pandemia.
+
+```{r tabela-periodos-pandemia}
+tabela_periodos <- tabela5 |>
+  filter(Status == "OK") |>
+  mutate(
+    Grupo = sub(" menos homens brancos$", "", Comparacao),
+    Periodo = case_when(
+      Ano == 2019 ~ "Pré-pandemia",
+      Ano %in% 2020:2021 ~ "Durante a pandemia",
+      Ano %in% 2022:2025 ~ "Pós-fase aguda"),
+    Periodo = factor(Periodo, levels = c("Pré-pandemia","Durante a pandemia","Pós-fase aguda"))) |>
+  group_by(`Grupo comparado` = Grupo, Periodo, Modelo) |>
+  summarise(Anos = n(),
+            `Total (log)` = mean(Diferencial_total),
+            Explicado = mean(Explicado),
+            `Não explicado` = mean(Nao_explicado),
+            Interação = mean(Interacao), .groups = "drop") |>
+  mutate(`Diferencial (%)` = 100 * (exp(`Total (log)`) - 1)) |>
+  select(`Grupo comparado`, Periodo, Modelo, Anos, `Total (log)`, `Diferencial (%)`,
+         Explicado, `Não explicado`, Interação) |>
+  arrange(factor(`Grupo comparado`, levels = c("Homens negros","Mulheres brancas","Mulheres negras")),
+          Periodo, factor(Modelo, levels = c("Base","Ampliado")))
+stopifnot(nrow(tabela_periodos) == 18, all(tabela_periodos$Anos %in% c(1, 2, 4)))
+knitr::kable(tabela_periodos, digits = c(0,0,0,0,4,1,4,4,4),
+  caption = "Tabela 15 (monografia) — Decomposição por período da pandemia, médias simples dos anos")
+readr::write_excel_csv2(tabela_periodos, "tabela_oaxaca_periodos_pandemia.csv")
+```
+
+## Tabela 10 — Coeficientes de escolaridade por grupo
+
+```{r}
+tabela10 <- resultados_oaxaca |> filter(Status=="OK") |> group_by(Modelo,Comparacao) |>
+  summarise(Anos_estimados=n_distinct(Ano),
+    across(starts_with("Coef_"), ~mean(.x,na.rm=TRUE)), .groups="drop")
+knitr::kable(tabela10,digits=4,caption="Tabela 10 — Coeficientes de escolaridade disponíveis (referência: Médio completo), média dos anos estimados, por modelo e comparação")
+readr::write_excel_csv2(tabela10,"tabela10_retornos_escolaridade.csv")
+```
+
+## Tabela 15 — Índice de escolaridade e escolaridade equivalente (modelo Base)
+
+O índice inicial I_g considera os sete níveis educacionais, ponderando suas proporções pelos coeficientes dos homens brancos do modelo Base, com médio completo normalizado em zero. Sua representação em uma escala binária médio/superior é q_g = I_g / b_HB,sup. O índice ajustado é I*_g = I_g − D̄_g, representado por q*_g = I*_g / b_HB,sup. Somente q_g e q*_g são comparáveis nessa escala: a participação efetiva de superior completo é outra estatística, pois a distribuição real inclui os sete níveis. Todos os cálculos abaixo usam valores não arredondados, coeficientes médios anuais e proporções agrupadas. O exercício é exclusivo do Base, sem controles de inserção ocupacional; não corresponde ao M5 nem prevê o efeito de aumentar matrículas.
+
+```{r tabela15}
+base_ref <- tabela10 |> dplyr::filter(Modelo == "Base") |> dplyr::select(dplyr::starts_with("Coef_ref_"))
+## No modelo Base os coeficientes dos homens brancos são os mesmos nas três comparações.
+stopifnot(all(vapply(base_ref, function(x) diff(range(x)) < 1e-8, logical(1))))
+beta_hb <- unlist(base_ref[1, ])
+names(beta_hb) <- sub("^Coef_ref_", "", names(beta_hb))
+beta_sup <- unname(beta_hb["Superior.completo"])
+niveis_idx <- setdiff(rotulos_esc, "Médio completo")
+
+indice_grupo <- function(g) {
+  d <- tabela2a |> dplyr::filter(Grupo == g)
+  sum(vapply(niveis_idx, function(n) {
+    p <- d$`Percentual ponderado`[as.character(d$`Nível de instrução`) == n] / 100
+    if (!length(p)) p <- 0
+    p * unname(beta_hb[make.names(n)])
+  }, numeric(1)))
+}
+pct_sup <- function(g) {
+  d <- tabela2a |> dplyr::filter(Grupo == g, as.character(`Nível de instrução`) == "Superior completo")
+  if (nrow(d)) d$`Percentual ponderado` else 0
+}
+
+tabela15 <- tibble::tibble(Grupo = c("Homens negros", "Mulheres brancas", "Mulheres negras")) |>
+  dplyr::mutate(
+    `Superior completo (%)` = vapply(Grupo, pct_sup, numeric(1)),
+    `Índice de escolaridade` = vapply(Grupo, indice_grupo, numeric(1)),
+    `Diferencial total (log)` = vapply(Grupo, function(g) {
+      tabela4 |> dplyr::filter(Modelo == "Base", Comparacao == paste(g, "menos homens brancos")) |> dplyr::pull(Diferencial_total)
+    }, numeric(1)),
+    `Não explicado (log)` = vapply(Grupo, function(g) {
+      tabela4 |> dplyr::filter(Modelo == "Base", Comparacao == paste(g, "menos homens brancos")) |> dplyr::pull(Nao_explicado)
+    }, numeric(1)),
+    `Índice necessário` = `Índice de escolaridade` - `Diferencial total (log)`,
+    `Coeficiente superior HB (Base)` = beta_sup,
+    `Equivalente binário inicial (%)` = 100 * `Índice de escolaridade` / beta_sup,
+    `Superior completo equivalente (%)` = 100 * `Índice necessário` / beta_sup,
+    `Não explicado / prêmio do superior (%)` = 100 * abs(`Não explicado (log)`) / beta_sup
+  )
+cat("Índice dos homens brancos:", indice_grupo("Homens brancos"), "| máximo possível (coef. superior completo):", beta_sup, "\n")
+knitr::kable(tabela15, digits = 3,
+  caption = "Tabela 15 — Índice de escolaridade e escolaridade equivalente, modelo Base")
+readr::write_excel_csv2(tabela15, "tabela15_equivalencia_escolaridade.csv")
+```
+
+## Gráfico 3 — Componentes explicado e não explicado
+
+```{r}
+grafico3 <- resultados_oaxaca |> filter(Status=="OK") |>
+  select(Ano,Modelo,Comparacao,Explicado,Nao_explicado) |>
+  pivot_longer(c(Explicado,Nao_explicado),names_to="Componente",values_to="Valor") |>
+  mutate(Componente=recode(Componente, Explicado="Explicado", Nao_explicado="Não explicado"),
+         Comparacao=recode(Comparacao,
+           "Homens negros menos homens brancos"="Homens negros",
+           "Mulheres brancas menos homens brancos"="Mulheres brancas",
+           "Mulheres negras menos homens brancos"="Mulheres negras")) |>
+  ggplot(aes(Ano,Valor,color=Componente,group=Componente)) +
+  geom_hline(yintercept=0,linetype="dashed",color="gray45") + geom_line() + geom_point(size=1.8) +
+  facet_grid(Modelo~Comparacao,scales="fixed") + scale_x_continuous(breaks=2019:2025) +
+  labs(title=NULL,x="Ano",y="Componente em log-rendimento",color="Componente") +
+  theme_minimal(base_size=10) + theme(axis.text.x=element_text(angle=45,hjust=1))
+grafico3
+```
+
+```{r}
+ggsave("grafico3_componentes_oaxaca.png",grafico3,width=12,height=8,dpi=300)
+```
+
+## Verificação da soma dos componentes
+
+```{r}
+verificacao_soma <- resultados_oaxaca |> filter(Status=="OK") |>
+  mutate(Soma_componentes=Explicado+Nao_explicado+Interacao,
+    Diferenca=abs(Diferencial_total-Soma_componentes),Confere=Diferenca<1e-6) |>
+  select(Ano,Modelo,Comparacao,Diferencial_total,Soma_componentes,Diferenca,Confere)
+knitr::kable(verificacao_soma,digits=8,caption="Conferência: explicado + não explicado + interação = total")
+```
+
+```{r}
+if (any(!verificacao_soma$Confere,na.rm=TRUE)) warning("Verifique a identidade da decomposição.")
+```
+
+# 8. Sensibilidade sem exclusão de outliers
+
+```{r}
+sensibilidade <- purrr::pmap_dfr(comb,function(Ano,grupo_comparado,Modelo) {
+  tryCatch(rodar_oaxaca(base_sem_corte,Ano,grupo_comparado,Modelo),
+    error=function(e) tibble(Ano=Ano,Modelo=Modelo,
+      Comparacao=paste(grupo_comparado,"menos homens brancos"),
+      Diferencial_total=NA_real_,Explicado=NA_real_,Nao_explicado=NA_real_,Interacao=NA_real_,
+      N_referencia=NA_integer_,N_comparado=NA_integer_,Erro_soma=NA_real_,Status="ERRO",Erro=conditionMessage(e)))
+})
+tabela9 <- sensibilidade |> filter(Status=="OK") |> group_by(Modelo,Comparacao) |>
+  summarise(Anos_estimados=n_distinct(Ano),Diferencial_total=mean(Diferencial_total),
+    Explicado=mean(Explicado),Nao_explicado=mean(Nao_explicado),Interacao=mean(Interacao),.groups="drop")
+knitr::kable(tabela9,digits=4,caption="Tabela 9 — Análise de sensibilidade sem corte de outliers (média dos componentes anuais; quatro casas decimais)")
+```
+
+```{r}
+readr::write_excel_csv2(tabela9,"tabela9_sensibilidade_sem_outliers.csv")
+```
+
+# 9. Hipóteses e contribuição educacional
+
+A pesquisa parte de duas hipóteses. A primeira é que as diferenças de rendimento-hora entre homens e mulheres são parcialmente explicadas pela escolaridade; entretanto, a escolaridade pode não produzir retornos equivalentes para homens e mulheres. A segunda é que, mesmo após o controle por escolaridade e demais características observáveis, permanece uma parcela não explicada do diferencial de rendimento-hora, possivelmente maior na comparação entre homens brancos e mulheres negras.
+
+A primeira hipótese é avaliada pela contribuição do bloco educacional e pela comparação dos prêmios superior/médio entre mulheres e homens da mesma raça. Diferenças no mesmo diploma descrevem níveis remuneratórios, não diferenças entre prêmios. As tabelas não estimam o efeito causal da educação nem fundamentam afirmações de significância estatística dos retornos. A segunda hipótese é examinada pela persistência do componente não explicado após os controles e pela sua magnitude entre comparações.
+
+# 10. Exportação dos resultados
+
+```{r}
+saveRDS(base_analitica,"base_analitica_servicos_parana_2019_2025.rds")
+readr::write_excel_csv2(base_analitica,"base_analitica_servicos_parana_2019_2025.csv")
+saveRDS(base_sem_corte,"base_analitica_sem_corte_outliers.rds")
+saveRDS(resultados_oaxaca,"resultados_oaxaca_completos.rds")
+readr::write_excel_csv2(resultados_oaxaca,"resultados_oaxaca_completos.csv")
+readr::write_excel_csv2(erros_oaxaca,"diagnostico_erros_oaxaca.csv")
+readr::write_excel_csv2(resumo_outliers,"resumo_outliers.csv")
+cat("Arquivos exportados na pasta de saída:", normalizePath(getwd(), winslash="/", mustWork=FALSE), "\n")
+```
+
+# Limitações e correspondência com a monografia
+
+Os resultados descrevem associações entre ocupados com rendimentos positivos. A seleção no emprego não foi corrigida; seu possível sinal depende da relação entre participação e rendimentos potenciais. O corte e o suporte são mantidos nas réplicas e não há ajuste dos testes por multiplicidade. Categorias raras limitam a inferência em parte das decomposições; o componente não explicado não identifica exclusivamente discriminação.
+
+| Saída da análise | Tabela da monografia |
+|---|---|
+| Tabela 1, Tabela 2 e Tabela 2A | Tabelas 1, 2 e 3 |
+| Tabela 3 | Tabela 4 |
+| Tabelas 6, 6A e 7 | Tabelas 5, 6 e 7 |
+| Tabelas 8, 8A e 16 | Tabelas 8, 9 e 10 |
+| Tabela 19; Tabela 20; prêmio superior/médio | Tabelas 11, 12 e 13 (IC95% na Tabela A1) |
+| Decomposição média | Tabela 14 |
+| Contribuição dos blocos ao componente explicado | Tabela 16 |
+| Exercício de equivalência escolar | Tabela 17 |
+| Sensibilidade sem corte | Tabela 18 |
+| Decomposição por período da pandemia | Tabela 15 (gerada na seção Decomposição por período da pandemia, `tabela_oaxaca_periodos_pandemia.csv`) |
+| Quadro final do complemento | Quadro 6 |
+
+# Inferência e características dos dados
+
+## Rendimentos nominais e desenho amostral
+
+A referência monetária é a média de abril–junho de 2026. Os rendimentos nominais foram relidos dos arquivos oficiais do IBGE, antes de multiplicar pelo fator Habitual. A aplicação do fator ocorre uma única vez. Os códigos dos grupamentos 04–11 pertencem à variável VD4010 e se baseiam na CNAE-Domiciliar.
+
+```{r rastreabilidade-r5}
+nominalidade <- base_bruta |>
+  mutate(Ano=as.integer(Ano)) |>
+  group_by(Ano) |>
+  summarise(N_renda=sum(is.finite(VD4016)),
+    N_fracionarios=sum(is.finite(VD4016) & abs(VD4016-round(VD4016))>1e-7),
+    .groups="drop")
+knitr::kable(nominalidade)
+write_excel_csv2(nominalidade,"diagnostico_nominalidade.csv")
+reps <- sprintf("V1028%03d",1:200)
+stopifnot(all(reps %in% names(base_bruta)))
+cat("Pesos replicados:",length(reps),"\n")
+stopifnot(all(vapply(base_bruta[reps],function(x)all(is.finite(x)&x>=0),logical(1))))
+mapa_upa <- base_bruta |> distinct(UPA,Estrato) |> count(UPA)
+stopifnot(all(mapa_upa$n==1))
+diagnostico_desenho <- base_bruta |>
+  mutate(Ano=as.integer(Ano)) |>
+  distinct(Ano,Estrato,UPA) |>
+  count(Ano,Estrato,name="UPAs")
+knitr::kable(diagnostico_desenho |> group_by(Ano) |>
+  summarise(Estratos=n(),UPAs=sum(UPAs),Estratos_unitarios=sum(UPAs==1),.groups="drop"))
+write_excel_csv2(diagnostico_desenho,"diagnostico_UPAs_estratos.csv")
+write_excel_csv2(resultados_oaxaca |>
+  select(Ano,Modelo,Comparacao,starts_with("N_"),Exclusoes_suporte,Status),
+  "diagnostico_suporte_oaxaca.csv")
+writeLines(capture.output(sessionInfo()),"sessionInfo_R12.txt")
+write_excel_csv2(tibble(Arquivo=c(basename(arquivo_base),basename(arquivo_deflator)),
+  SHA256=c(digest::digest(arquivo_base,algo="sha256",file=TRUE),sha_deflator)),
+  "manifesto_entradas_sha256.csv")
+```
+
+## M5: intervalos condicionais e teste conjunto
+
+O modelo agrupado é estimado com V1028, estratos e conglomerados UPA persistentes nos sete anos. Não se acrescenta o ano ao identificador UPA, evitando impor independência entre observações da mesma unidade amostral em anos distintos. Esta é uma aproximação por linearização com pesos finais calibrados, não uma reprodução da covariância temporal das réplicas oficiais. Os graus de liberdade são os de conglomerados menos estratos e os termos estimados. As decomposições anuais, na seção seguinte, usam as 200 réplicas fornecidas no RDS. A documentação do [pacote survey](https://r-survey.r-forge.r-project.org/survey/html/svydesign.html) descreve a especificação de estratos, pesos, conglomerados e domínios; a [nota técnica do IBGE](https://www.ibge.gov.br/biblioteca/visualizacao/livros/liv101882.pdf) descreve as réplicas calibradas.
+
+```{r inferencia-m5}
+options(survey.lonely.psu="adjust",survey.adjust.domain.lonely=TRUE)
+vars_desenho <- base_bruta |>
+  transmute(.id_linha,UPA=as.character(UPA),Estrato=as.character(Estrato),peso=V1028) |>
+  left_join(dados_comuns |> select(-UPA,-Estrato,-peso),by=".id_linha") |>
+  mutate(no_modelo=.id_linha %in% dados_comuns$.id_linha)
+desenho_total <- survey::svydesign(ids=~UPA,strata=~Estrato,weights=~peso,
+  data=vars_desenho,nest=TRUE)
+desenho_modelo <- subset(desenho_total,no_modelo)
+modelo_m5_svy <- survey::svyglm(formula(modelo_m5),design=desenho_modelo,
+  family=gaussian())
+ok <- !is.na(coef(modelo_m5))
+b <- coef(modelo_m5)[ok]
+bsvy <- coef(modelo_m5_svy)
+stopifnot(max(abs(b-bsvy[names(b)]))<1e-6)
+V <- vcov(modelo_m5_svy)[names(b),names(b),drop=FALSE]
+gl <- modelo_m5_svy$df.residual
+stopifnot(gl>0)
+IC_contraste <- function(L) {
+  if (!contraste_estimavel(modelo_m5,L))
+    return(tibble(log_dif=NA_real_,EP=NA_real_,Dif_pct=NA_real_,
+      IC95_inf=NA_real_,IC95_sup=NA_real_,p=NA_real_,Estimavel=FALSE))
+  L <- L[names(b)]
+  est <- sum(L*b)
+  ep <- sqrt(max(0,as.numeric(t(L)%*%V%*%L)))
+  q <- qt(.975,df=gl)
+  tibble(log_dif=est,EP=ep,Dif_pct=100*expm1(est),
+    IC95_inf=100*expm1(est-q*ep),IC95_sup=100*expm1(est+q*ep),
+    p=if(ep>0)2*pt(-abs(est/ep),df=gl) else NA_real_,Estimavel=TRUE)
+}
+ic19 <- purrr::pmap_dfr(
+  tidyr::expand_grid(nivel=niveis_m5,grupos_spec |> filter(grupo!="Homens brancos")),
+  function(nivel,grupo,mulher,negra)
+    bind_cols(tibble(Nivel=nivel,Grupo=grupo),
+      IC_contraste(L_nivel(nivel,mulher,negra,nivel_ref=nivel))))
+ic20 <- purrr::pmap_dfr(tidyr::expand_grid(nivel=niveis_m5,grupos_spec),
+  function(nivel,grupo,mulher,negra)
+    bind_cols(tibble(Nivel=nivel,Grupo=grupo),
+      IC_contraste(L_nivel(nivel,mulher,negra,nivel_ref="Médio completo"))))
+knitr::kable(ic19,digits=4,caption="M5: contrastes no mesmo nível, IC95% aproximado por UPA/estrato")
+knitr::kable(ic20,digits=4,caption="M5: contrastes com homem branco de médio completo, IC95% aproximado")
+write_excel_csv2(ic19,"tabela19_M5_IC95_UPA.csv")
+write_excel_csv2(ic20,"tabela20_M5_IC95_UPA.csv")
+cat("Graus de liberdade da inferência agrupada:",gl,"\n")
+print(survey::regTermTest(modelo_m5_svy,~escolaridade_fator:sexo:cor_raca))
+saveRDS(modelo_m5_svy,"modelo_M5_survey_R12.rds")
+```
+
+Não rejeitar um diferencial zero não demonstra equivalência. Nenhuma margem de equivalência foi definida a posteriori; os resultados continuam sendo associações, não efeitos causais da escolaridade. Os intervalos são pontuais, sem correção por multiplicidade.
+
+## Oaxaca: 200 réplicas oficiais por ano
+
+O método de cálculo dos erros-padrão segue o uso de `svrepdesign(type="bootstrap", mse=TRUE)` documentado no [código do PNADcIBGE](https://rdrr.io/cran/PNADcIBGE/src/R/pnadc_design.R). A seleção principal pelo corte de outliers e o suporte categórico de cada par são mantidos fixos nas réplicas; os intervalos são condicionais a essas escolhas, não incorporam a incerteza de seleção dos percentis. Não se calcula um intervalo agrupado artificialmente supondo independência entre anos. Réplicas não estimáveis são contadas e não são descartadas para produzir um intervalo mais favorável.
+
+```{r inferencia-oaxaca}
+preparar_par <- function(ano,g,modelo) {
+  controles <- if(modelo=="Ampliado")
+    intersect(c("atividade","posicao_ocupacao","grupamento_ocupacional"),names(base_analitica)) else character()
+  d <- base_analitica |>
+    filter(Ano==ano,as.character(grupo)%in%c("Homens brancos",g))
+  for(v in controles) d <- d |> filter(!is.na(.data[[v]]))
+  fatores <- c("escolaridade_fator",controles)
+  for(v in fatores) {
+    comuns <- intersect(as.character(d[[v]][as.character(d$grupo)=="Homens brancos"]),
+                        as.character(d[[v]][as.character(d$grupo)==g]))
+    d <- d |> filter(as.character(.data[[v]]) %in% comuns)
+    d[[v]] <- factor(as.character(d[[v]]))
+  }
+  if("Médio completo" %in% levels(d$escolaridade_fator))
+    d$escolaridade_fator <- relevel(d$escolaridade_fator,ref="Médio completo")
+  termos <- c("idade","idade_sq","escolaridade_fator",controles)
+  X <- model.matrix(reformulate(termos),d)
+  varia <- vapply(seq_len(ncol(X)),function(j)j==1 || sd(X[,j])>0,logical(1))
+  X <- X[,varia,drop=FALSE]
+  q <- qr(X); X <- X[,q$pivot[seq_len(q$rank)],drop=FALSE]
+  list(d=d,X=X,ref=as.character(d$grupo)=="Homens brancos")
+}
+decompor_matriz <- function(p,w) {
+  r <- p$ref; X<-p$X; y<-p$d$ln_rendimento_hora
+  if(sum(w[r])<=0 || sum(w[!r])<=0) stop("Grupo sem peso")
+  fr<-lm.wfit(X[r,,drop=FALSE],y[r],w[r])
+  fc<-lm.wfit(X[!r,,drop=FALSE],y[!r],w[!r])
+  br<-fr$coefficients; bc<-fc$coefficients
+  total<-weighted.mean(y[!r],w[!r])-weighted.mean(y[r],w[r])
+  if(any(!is.finite(c(br,bc))))
+    return(c(Diferencial_total=total,Explicado=NA_real_,Nao_explicado=NA_real_,
+             Interacao=NA_real_,Exp_escolaridade=NA_real_))
+  xr<-colSums(X[r,,drop=FALSE]*w[r])/sum(w[r])
+  xc<-colSums(X[!r,,drop=FALSE]*w[!r])/sum(w[!r])
+  e<-(xc-xr)*br
+  c(Diferencial_total=total,
+    Explicado=sum(e),Nao_explicado=sum(xr*(bc-br)),
+    Interacao=sum((xc-xr)*(bc-br)),
+    Exp_escolaridade=sum(e[grepl("^escolaridade_fator",colnames(X))]))
+}
+inferir_par <- function(Ano,grupo_comparado,Modelo) {
+  cat("Réplicas:",Ano,Modelo,grupo_comparado,"\n")
+  p <- preparar_par(Ano,grupo_comparado,Modelo)
+  pontual <- decompor_matriz(p,p$d$peso)
+  replicadas <- vapply(reps,function(v)tryCatch(decompor_matriz(p,p$d[[v]]),
+    error=function(e)rep(NA_real_,length(pontual))),numeric(length(pontual)))
+  rownames(replicadas)<-names(pontual)
+  nvalidas<-rowSums(is.finite(replicadas))
+  escala <- survey::svrepdesign(data=data.frame(w=1),
+    weights=~w,repweights=matrix(1,nrow=1,ncol=200),type="bootstrap",
+    combined.weights=TRUE,mse=TRUE)$scale
+  ep <- vapply(seq_along(pontual),function(j)
+    if(nvalidas[j]==200)sqrt(sum((replicadas[j,]-pontual[j])^2)*escala) else
+      NA_real_,numeric(1))
+  out<-tibble(Ano=Ano,Modelo=Modelo,Grupo=grupo_comparado,
+    Componente=names(pontual),Estimativa=as.numeric(pontual),EP=ep,
+    IC95_inf=as.numeric(pontual)-qt(.975,200)*ep,
+    IC95_sup=as.numeric(pontual)+qt(.975,200)*ep,
+    Replicas_validas=nvalidas,Replicas_totais=200,
+    Condicional_suporte_corte=TRUE)
+  saveRDS(list(pontual=pontual,replicadas=replicadas,
+    escala=escala,ids=p$d$.id_linha),
+    paste0("replicas_oaxaca_",Ano,"_",Modelo,"_",gsub(" ","_",grupo_comparado),".rds"))
+  out
+}
+ic_oaxaca <- purrr::pmap_dfr(comb,inferir_par)
+knitr::kable(ic_oaxaca,digits=5,caption="Componentes anuais: IC95% por réplicas calibradas")
+write_excel_csv2(ic_oaxaca,"oaxaca_IC95_replicas_oficiais.csv")
+stopifnot(max(abs(
+  ic_oaxaca |> filter(Componente=="Diferencial_total") |> pull(Estimativa) -
+    resultados_oaxaca$Diferencial_total))<1e-7)
+```
+
+## Segunda hipótese e comparação com suporte idêntico
+
+Os contrastes da segunda hipótese comparam os componentes não explicados usando as mesmas réplicas dentro de cada ano. Não rejeitar um contraste zero não invalida a ordenação pontual, mas impede afirmar superioridade estatística. Os intervalos não incorporam uma correção para as múltiplas comparações entre anos, modelos e grupos.
+
+```{r segunda-hipotese-e-suporte}
+ler_replicas <- function(ano,modelo,g) readRDS(paste0(
+  "replicas_oaxaca_",ano,"_",modelo,"_",gsub(" ","_",g),".rds"))
+contrastes_segunda_hipotese <- purrr::pmap_dfr(tidyr::expand_grid(Ano=anos,Modelo=modelos,
+  Comparado=c("Homens negros","Mulheres brancas")),
+  function(Ano,Modelo,Comparado) {
+    mn<-ler_replicas(Ano,Modelo,"Mulheres negras")
+    outro<-ler_replicas(Ano,Modelo,Comparado)
+    d<-unname(mn$pontual["Nao_explicado"]-outro$pontual["Nao_explicado"])
+    rb<-mn$replicadas["Nao_explicado",]-outro$replicadas["Nao_explicado",]
+    n<-sum(is.finite(rb))
+    ep<-if(n==200)sqrt(sum((rb-d)^2)*mn$escala) else NA_real_
+    tibble(Ano=Ano,Modelo=Modelo,Comparado=Comparado,Diferenca_MN_menos_outro=d,
+      EP=ep,IC95_inf=d-qt(.975,200)*ep,IC95_sup=d+qt(.975,200)*ep,
+      Replicas_validas=n)
+  })
+knitr::kable(contrastes_segunda_hipotese,digits=5)
+write_excel_csv2(contrastes_segunda_hipotese,"segunda_hipotese_contrastes_nao_explicado_IC95.csv")
+suporte_identico <- purrr::pmap_dfr(tidyr::expand_grid(Ano=anos,Grupo=grupos_cmp),
+  function(Ano,Grupo) {
+    ids<-preparar_par(Ano,Grupo,"Ampliado")$d$.id_linha
+    d<-base_analitica |> filter(.id_linha %in% ids)
+    b<-rodar_oaxaca(d,Ano,Grupo,"Base")
+    a<-rodar_oaxaca(d,Ano,Grupo,"Ampliado")
+    stopifnot(b$N_referencia==a$N_referencia,b$N_comparado==a$N_comparado,
+      abs(b$Diferencial_total-a$Diferencial_total)<1e-8)
+    bind_rows(b,a) |> mutate(Suporte_identico=TRUE)
+  })
+knitr::kable(suporte_identico |> select(Ano,Modelo,Comparacao,
+  Diferencial_total,Explicado,Nao_explicado,Interacao,N_referencia,N_comparado),digits=5)
+write_excel_csv2(suporte_identico,"oaxaca_suporte_identico_Base_Ampliado.csv")
+```
+
+## Verificações de robustez e encerramento
+
+```{r verificacoes-r5}
+stopifnot(nrow(base_sem_corte)==52203L,nrow(base_analitica)==51169L)
+stopifnot(nrow(resultados_oaxaca)==42L,all(resultados_oaxaca$Status=="OK"))
+stopifnot(max(abs(resultados_oaxaca$Erro_soma))<1e-7)
+stopifnot(all(ic19$Estimavel),all(ic20$Estimavel))
+cat("Auditoria concluída: 42 decomposições pontuais; identidade algébrica verificada.\n")
+cat("Intervalos anuais só são publicados onde todas as 200 réplicas são válidas.\n")
+saveRDS(list(coeficientes_m5=coeficientes_m5,
+  tabela19=tabela19,tabela20=tabela20,ic19=ic19,ic20=ic20,
+  ic_oaxaca=ic_oaxaca,geografia=base_reg |> count(Ano,tipo_area),
+  nominalidade=nominalidade,graus_liberdade=gl,
+  contrastes_segunda_hipotese=contrastes_segunda_hipotese,suporte_identico=suporte_identico,
+  resultados_oaxaca=resultados_oaxaca), "resumo_validacao_R12.rds")
+```
+
+
+```{r checkpoint-R7, include=FALSE}
+save.image(file.path(pasta_saida,"ambiente_R12.RData"))
+```
+
+# Complementos: inferência, suporte amostral e sensibilidade
+
+Os testes abaixo são diagnósticos auxiliares, não decisões de confirmação das hipóteses no texto da monografia. Usam contrastes lineares e a covariância do M5 estimada pela aproximação UPA/estrato. A diferença entre dois contrastes considera a covariância entre eles, e não a sobreposição visual de intervalos separados. O teste de um contraste tem estatística F de Wald com um grau de liberdade no numerador.
+
+```{r complemento-inferencia}
+wald_L <- function(nome,L) {
+  ok<-!is.na(coef(modelo_m5))
+  stopifnot(contraste_estimavel(modelo_m5,L))
+  z<-IC_contraste(L)
+  est<-sum(L[names(b)]*b)
+  se<-sqrt(drop(t(L[names(b)])%*%V%*%L[names(b)]))
+  tibble(Contraste=nome,Log=est,EP=se,F=(est/se)^2,
+         gl_num=1,gl_den=gl,p=pf((est/se)^2,1,gl,lower.tail=FALSE),
+         Percentual=100*expm1(est),
+         IC_inf=100*expm1(est-qt(.975,gl)*se),
+         IC_sup=100*expm1(est+qt(.975,gl)*se))
+}
+wald_novos<-bind_rows(
+  wald_L("Diagnóstico: mulheres brancas x homens brancos, superior",
+    L_nivel("Superior completo",TRUE,FALSE,"Superior completo",FALSE,FALSE)),
+  wald_L("Diagnóstico: mulheres negras x homens negros, superior",
+    L_nivel("Superior completo",TRUE,TRUE,"Superior completo",FALSE,TRUE)),
+  wald_L("Mulheres negras: superior x médio",
+    L_nivel("Superior completo",TRUE,TRUE,"Médio completo",TRUE,TRUE)),
+  wald_L("Mudança do hiato MN x HB: superior menos médio",
+    L_nivel("Superior completo",TRUE,TRUE,"Superior completo")-
+    L_nivel("Médio completo",TRUE,TRUE,"Médio completo")),
+  wald_L("Mudança do hiato MB x HB: superior menos médio",
+    L_nivel("Superior completo",TRUE,FALSE,"Superior completo")-
+    L_nivel("Médio completo",TRUE,FALSE,"Médio completo"))
+)
+write_excel_csv2(wald_novos,"Wald_contrastes_R12.csv")
+print(wald_novos,width=Inf)
+celulas_n<-dados_comuns|>mutate(Grupo=paste0(if_else(sexo=="Mulher","Mulheres","Homens"),
+      if_else(cor_raca=="Negra"," negras"," brancas")),
+      Grupo=recode(Grupo,"Homens negras"="Homens negros","Homens brancas"="Homens brancos"))|>
+  count(escolaridade_fator,Grupo,name="n",.drop=FALSE)
+write_excel_csv2(celulas_n,"n_celulas_escolaridade_R12.csv")
+print(celulas_n,n=28)
+
+# Modelo reduzido comparável ao M5: mantém área e todas as interações duplas.
+f_reduzida<-update(formula(modelo_m5), .~.-escolaridade_fator:sexo:cor_raca)
+m4geo_lm<-lm(f_reduzida,data=dados_comuns,weights=peso)
+m4geo_svy<-survey::svyglm(f_reduzida,design=desenho_modelo,family=gaussian())
+print(survey::regTermTest(modelo_m5_svy,~escolaridade_fator:sexo:cor_raca))
+sens_primeira_hipotese_reduzida<-map_dfr(c("Branca","Negra"),function(raca){
+  nd<-dados_comuns[rep(1,2),,drop=FALSE]
+  nd$escolaridade_fator<-factor("Superior completo",levels=modelo_m5$xlevels$escolaridade_fator)
+  nd$sexo<-factor(c("Mulher","Homem"),levels=modelo_m5$xlevels$sexo)
+  nd$cor_raca<-factor(raca,levels=modelo_m5$xlevels$cor_raca)
+  X<-model.matrix(delete.response(terms(m4geo_lm)),nd,contrasts.arg=m4geo_lm$contrasts,
+      xlev=m4geo_lm$xlevels)
+  bb<-coef(m4geo_svy);ll<-X[1,names(bb)]-X[2,names(bb)]
+  vv<-vcov(m4geo_svy);ee<-sum(ll*bb);ss<-sqrt(drop(t(ll)%*%vv%*%ll))
+  tibble(Raca=raca,Log=ee,Percentual=100*expm1(ee),
+         p=2*pt(-abs(ee/ss),m4geo_svy$df.residual))
+})
+write_excel_csv2(sens_primeira_hipotese_reduzida,"primeira_hipotese_modelo_reduzido_R12.csv")
+```
+
+## Testes de significância estatística das variáveis do M5
+
+Esta seção responde à contribuição da banca sobre a significância estatística das variáveis, em especial raça/cor e as interações. Todos os testes usam os coeficientes `b`, a covariância `V` e os graus de liberdade `gl` do M5 estimado com o desenho amostral (linearização por UPA/estrato), os mesmos objetos usados nos intervalos da Tabela 19. Os testes de Wald são conjuntos por termo: para variáveis categóricas, testam se todos os coeficientes associados ao termo são simultaneamente nulos, de modo que o resultado não depende da categoria de referência. Os p-valores são aproximados, porque a variância é obtida por aproximação e não reproduz integralmente a variância oficial do desenho. Com amostra grande, diferenças pequenas tendem a ser significativas; por isso, a leitura combina o p-valor com a magnitude do diferencial. Rejeitar a nulidade não indica efeito causal.
+
+```{r significancia-variaveis-m5}
+# Objetos já existentes: modelo_m5, modelo_m5_svy, b, V, gl, L_nivel, IC_contraste, wald_L, ic_oaxaca.
+stopifnot(exists("b"), exists("V"), exists("gl"), exists("ic_oaxaca"))
+
+rotulos_m5 <- attr(terms(formula(modelo_m5)), "term.labels")
+mm_m5      <- model.matrix(modelo_m5)
+assign_m5  <- attr(mm_m5, "assign")
+colunas_m5 <- colnames(mm_m5)
+
+# Termos que contêm a variável v (efeito principal e interações)
+tem_var <- function(v) rotulos_m5[grepl(paste0("(^|:)", v, "(:|$)"), rotulos_m5)]
+
+sinal <- function(p) dplyr::case_when(
+  is.na(p) ~ NA_character_, p < .001 ~ "***", p < .01 ~ "**",
+  p < .05 ~ "*", p < .10 ~ ".", TRUE ~ "n.s.")
+
+# Teste de Wald conjunto: H0 = todos os coeficientes dos termos são zero.
+wald_termos <- function(rotulo, termos) {
+  pos <- match(termos, rotulos_m5)
+  if (anyNA(pos)) stop("Termo inexistente no M5: ", paste(termos[is.na(pos)], collapse = "; "))
+  cols <- intersect(colunas_m5[assign_m5 %in% pos], names(b))  # exclui coeficientes NA (aliased)
+  q <- length(cols)
+  if (q == 0) return(tibble(Teste = rotulo, Termos = paste(termos, collapse = " + "),
+                            gl_num = 0L, gl_den = gl, F = NA_real_, p = NA_real_))
+  beta <- b[cols]
+  Vc   <- V[cols, cols, drop = FALSE]
+  Fs   <- drop(t(beta) %*% solve(Vc, beta)) / q
+  tibble(Teste = rotulo, Termos = paste(termos, collapse = " + "),
+         gl_num = q, gl_den = gl, F = Fs, p = pf(Fs, q, gl, lower.tail = FALSE))
+}
+
+# A. Cada termo do M5 e blocos de interesse
+sig_termos <- dplyr::bind_rows(
+  purrr::map_dfr(rotulos_m5, ~ wald_termos(paste("Termo:", .x), .x)),
+  wald_termos("Escolaridade (efeito principal + interações)", tem_var("escolaridade_fator")),
+  wald_termos("Sexo (efeito principal + interações)",         tem_var("sexo")),
+  wald_termos("Raça/cor (efeito principal + interações)",     tem_var("cor_raca")),
+  wald_termos("Interações que envolvem raça/cor",             setdiff(tem_var("cor_raca"), "cor_raca")),
+  wald_termos("Todas as interações entre escolaridade, sexo e raça/cor",
+              rotulos_m5[grepl(":", rotulos_m5)])
+) |>
+  dplyr::mutate(Signif = sinal(p))
+knitr::kable(sig_termos |> dplyr::select(-Termos), digits = 4,
+  caption = "M5: testes de Wald conjuntos por termo (aproximação UPA/estrato). Signif.: *** p<0,001; ** p<0,01; * p<0,05; . p<0,10; n.s. não significativo")
+readr::write_excel_csv2(sig_termos, "significancia_termos_M5_R12.csv")
+
+# Conferência com a função do pacote survey para a interação tripla
+rt <- tryCatch(survey::regTermTest(modelo_m5_svy, ~escolaridade_fator:sexo:cor_raca,
+                                   method = "Wald", df = gl), error = function(e) NULL)
+if (!is.null(rt)) cat("regTermTest (interação tripla): p =", format(rt$p, digits = 4),
+  "| p calculado acima:", format(sig_termos$p[sig_termos$Termos == "escolaridade_fator:sexo:cor_raca"], digits = 4), "\n")
+
+# B. Raça/cor dentro de cada sexo e nível de instrução (negros x brancos), com Holm
+contr_raca <- purrr::pmap_dfr(
+  tidyr::expand_grid(nivel = niveis_m5, grupo_sexo = c("Homens", "Mulheres")),
+  function(nivel, grupo_sexo) {
+    mulher <- grupo_sexo == "Mulheres"
+    L <- L_nivel(nivel, mulher, TRUE, nivel_ref = nivel, mulher_ref = mulher, negra_ref = FALSE)
+    dplyr::bind_cols(
+      tibble(Nivel = nivel,
+             Comparacao = if (mulher) "Mulheres negras x mulheres brancas" else "Homens negros x homens brancos"),
+      IC_contraste(L))
+  }) |>
+  dplyr::mutate(p_Holm = p.adjust(p, method = "holm"), Signif = sinal(p), Signif_Holm = sinal(p_Holm))
+knitr::kable(contr_raca, digits = 4,
+  caption = "M5: diferencial negros x brancos por sexo e nível de instrução (%), com p-valor e p ajustado por Holm")
+readr::write_excel_csv2(contr_raca, "significancia_raca_contrastes_R12.csv")
+
+# C. Prêmio do superior sobre o médio: cada grupo contra os homens brancos (teste que faltava)
+premio <- function(mulher, negra) L_nivel("Superior completo", mulher, negra,
+  nivel_ref = "Médio completo", mulher_ref = mulher, negra_ref = negra)
+wald_seguro <- function(nome, L) tryCatch(wald_L(nome, L),
+  error = function(e) tibble(Contraste = nome))
+sig_premios <- dplyr::bind_rows(
+  wald_seguro("Prêmio superior/médio: homens negros - homens brancos",   premio(FALSE, TRUE)  - premio(FALSE, FALSE)),
+  wald_seguro("Prêmio superior/médio: mulheres brancas - homens brancos", premio(TRUE,  FALSE) - premio(FALSE, FALSE)),
+  wald_seguro("Prêmio superior/médio: mulheres negras - homens brancos",  premio(TRUE,  TRUE)  - premio(FALSE, FALSE)),
+  wald_seguro("Prêmio superior/médio: mulheres negras - mulheres brancas", premio(TRUE, TRUE)  - premio(TRUE,  FALSE)),
+  wald_seguro("Prêmio superior/médio: mulheres negras - homens negros",   premio(TRUE,  TRUE)  - premio(FALSE, TRUE))
+) |>
+  dplyr::rename(Razao_premios_pct = Percentual, IC_inf_pct = IC_inf, IC_sup_pct = IC_sup) |>
+  dplyr::mutate(p_Holm_3_primeiros = c(p.adjust(p[1:3], method = "holm"), NA_real_, NA_real_),
+                Signif = sinal(p))
+knitr::kable(sig_premios, digits = 4,
+  caption = "M5: diferença entre os prêmios do superior sobre o médio (log); Razao_premios_pct = 100[exp(dif.)-1]")
+readr::write_excel_csv2(sig_premios, "significancia_premios_R12.csv")
+
+# D. Componentes da decomposição de Oaxaca-Blinder: p-valores por réplicas (200 réplicas, mesma t de ic_oaxaca)
+oaxaca_p <- ic_oaxaca |>
+  dplyr::mutate(t = Estimativa / EP,
+                p = 2 * pt(-abs(t), df = 200),
+                Signif = sinal(p))
+readr::write_excel_csv2(oaxaca_p, "oaxaca_p_valores_R12.csv")
+knitr::kable(oaxaca_p |> dplyr::filter(Componente == "Nao_explicado") |>
+  dplyr::select(Ano, Modelo, Grupo, Estimativa, EP, p, Signif), digits = 4,
+  caption = "Componente não explicado por ano, modelo e grupo: p-valor por réplicas (sem correção para múltiplas comparações)")
+```
+
+**Como ler.** Em A, o teste de "Raça/cor (efeito principal + interações)" responde se a raça/cor tem alguma associação com o log-rendimento-hora, condicional às demais variáveis; o de "Interações que envolvem raça/cor" responde se esse diferencial varia com sexo e escolaridade. Em B, o diferencial negros x brancos aparece por sexo e nível, com p-valor bruto e ajustado por Holm (a família tem 14 comparações). Em C, o teste compara o prêmio do superior sobre o médio de cada grupo com o dos homens brancos, que testa se o retorno do superior difere entre os grupos. Em D, o p-valor dos componentes da decomposição usa a mesma estatística t das réplicas que gera o IC95%. Nenhum desses testes substitui a leitura da magnitude, e os p-valores não corrigem a multiplicidade entre anos, modelos e grupos, exceto o ajuste de Holm indicado em B e C.
+
+O corte principal usa os percentis não ponderados de 1% e 99% do rendimento-hora real, calculados uma única vez na amostra elegível empilhada dos sete anos e dos quatro grupos. O corte é simétrico em posição percentílica, não em reais; empates nos limites podem gerar números removidos diferentes. Não se trata de winsorização. O diagnóstico abaixo separa os cortes inferior e superior. As contribuições são a média das duas ordens possíveis de exclusão (alocação de Shapley); somam a diferença entre os resultados com os dois cortes e sem corte, mas não identificam causas nem erros individuais.
+
+```{r complemento-caudas}
+base_principal_salva<-base_analitica
+q<-as.numeric(quantile(base_sem_corte$rendimento_hora,c(.01,.99),na.rm=TRUE))
+cenarios<-list(
+  Sem_corte=base_sem_corte,
+  So_inferior=base_sem_corte|>filter(rendimento_hora>=q[1]),
+  So_superior=base_sem_corte|>filter(rendimento_hora<=q[2]),
+  Ambos=base_sem_corte|>filter(rendimento_hora>=q[1],rendimento_hora<=q[2]))
+res_caudas<-list()
+for(cc in names(cenarios)){
+  base_analitica<-cenarios[[cc]]
+  for(mm in c("Base","Ampliado")){
+    aa<-map_dfr(2019:2025,function(yy){
+      pp<-preparar_par(yy,"Mulheres negras",mm)
+      zz<-decompor_matriz(pp,pp$d$peso)
+      tibble(Ano=yy,D=zz[["Diferencial_total"]],E=zz[["Explicado"]],N=zz[["Nao_explicado"]])
+    })
+    res_caudas[[paste(cc,mm)]]<-aa|>mutate(Cenario=cc,Modelo=mm)
+  }
+}
+base_analitica<-base_principal_salva
+caudas_anos<-bind_rows(res_caudas)
+caudas_medias<-caudas_anos|>group_by(Modelo,Cenario)|>
+  summarise(across(c(D,E,N),mean),.groups="drop")|>
+  mutate(Hiato_pct=100*expm1(D),n=vapply(Cenario,function(z)nrow(cenarios[[z]]),integer(1)))
+write_excel_csv2(caudas_anos,"caudas_decomposicao_por_ano_R12.csv")
+write_excel_csv2(caudas_medias,"caudas_decomposicao_medias_R12.csv")
+contrib_caudas<-caudas_medias|>select(Modelo,Cenario,D)|>
+  pivot_wider(names_from=Cenario,values_from=D)|>
+  mutate(Mudanca_total=Ambos-Sem_corte,
+    Inferior=.5*((So_inferior-Sem_corte)+(Ambos-So_superior)),
+    Superior=.5*((So_superior-Sem_corte)+(Ambos-So_inferior)),
+    Parcela_inferior_pct=100*Inferior/Mudanca_total)
+write_excel_csv2(contrib_caudas,"contribuicao_caudas_R12.csv")
+diagnostico_caudas<-base_sem_corte|>
+  mutate(Cauda=case_when(rendimento_hora<q[1]~"Inferior",
+      rendimento_hora>q[2]~"Superior",TRUE~"Mantida"))|>
+  group_by(Cauda,grupo)|>summarise(n=n(),
+     Horas_mediana=median(horas_semanais,na.rm=TRUE),
+     Renda_nominal_mediana=median(as.numeric(VD4016),na.rm=TRUE),
+     Rendimento_hora_mediana=median(rendimento_hora,na.rm=TRUE),.groups="drop")
+write_excel_csv2(diagnostico_caudas,"diagnostico_caudas_R12.csv")
+write_excel_csv2(tibble(Percentil=c("1%","99%"),Valor=q),"limites_corte_R12.csv")
+print(caudas_medias,width=Inf);print(contrib_caudas,width=Inf);print(diagnostico_caudas,n=12,width=Inf)
+saveRDS(list(wald=wald_novos,n_celulas=celulas_n,caudas=caudas_medias,
+  contribuicoes=contrib_caudas,diagnostico=diagnostico_caudas),"complementos_R12.rds")
+```
+
+## Quadro final de avaliação das hipóteses
+
+```{r quadro-final-R7}
+PRIMEIRA_HIPOTESE_VIGENTE <- "A primeira é que as diferenças de rendimento-hora entre homens e mulheres são parcialmente explicadas pela escolaridade; entretanto, a escolaridade pode não produzir retornos equivalentes para homens e mulheres."
+SEGUNDA_HIPOTESE_VIGENTE <- "A segunda é que, mesmo após o controle por escolaridade e demais características observáveis, permanece uma parcela não explicada do diferencial de rendimento-hora, possivelmente maior na comparação entre homens brancos e mulheres negras."
+contrastes_primeira_hipotese<-wald_novos[1:2,]
+indic_segunda_hipotese<-resultados_oaxaca|>filter(Status=="OK")|>
+  select(Ano,Modelo,Comparacao,Nao_explicado)|>
+  pivot_wider(names_from=Comparacao,values_from=Nao_explicado)|>
+  mutate(MN_mais_desfavoravel=`Mulheres negras menos homens brancos` <
+    `Mulheres brancas menos homens brancos` &
+    `Mulheres negras menos homens brancos` < `Homens negros menos homens brancos`)|>
+  group_by(Modelo)|>summarise(Anos_com_componente_negativo=sum(MN_mais_desfavoravel),Anos=n(),.groups="drop")
+quadro_final<-tibble(
+  Hipotese=c(PRIMEIRA_HIPOTESE_VIGENTE,SEGUNDA_HIPOTESE_VIGENTE),
+  Resultado=c(
+    "Contribuição escolar heterogênea; prêmios superior/médio pontualmente distintos por sexo na mesma raça; diferenças no mesmo diploma são complementares.",
+    paste(paste0(indic_segunda_hipotese$Modelo,": ",indic_segunda_hipotese$Anos_com_componente_negativo,"/",indic_segunda_hipotese$Anos),collapse="; ")),
+  Conclusao=c(
+    "Primeira hipótese parcialmente compatível; contribuição escolar não uniforme (sem teste formal) e prêmios superior/médio menores que o dos homens brancos, com respaldo estatístico para mulheres negras, limítrofe para mulheres brancas e sem significância para homens negros (ver significancia_premios_R12.csv); não indica retornos causais.",
+    "Segunda hipótese compatível: componente não explicado persistente e maior em magnitude para mulheres negras; erro-padrão por réplicas indisponível em parte dos anos do Modelo Ampliado (ver oaxaca_p_valores_R12.csv); não comprova discriminação."))
+write_excel_csv2(quadro_final,"quadro4_verificacao_hipoteses.csv")
+print(quadro_final,width=Inf)
+```
+
+
+# Apresentação para a monografia: arredondamento único e intervalos
+
+As estatísticas exportadas mantêm precisão completa. O arredondamento é aplicado uma única vez na apresentação; não se convertem números já arredondados a duas casas para uma casa. Aproximadamente zero preserva a estimativa original no CSV e sua classificação de sinal.
+
+```{r saidas-monografia-r8}
+ic12_monografia <- ic19 |>
+  left_join(celulas_n,by=c("Nivel"="escolaridade_fator","Grupo")) |>
+  transmute(Nivel,Grupo,n,Diferencial=Dif_pct,IC95_inf,IC95_sup,p,Estimavel)
+# n (não ponderado) de homens brancos em cada nível: coluna "HB (n)" das Tabelas 11 e A1
+n_hb_nivel <- base_analitica |> filter(sexo=="Homem", cor_raca=="Branca") |>
+  count(Nivel=as.character(escolaridade_fator), name="HB_n")
+stopifnot(sum(n_hb_nivel$HB_n)==sum(base_analitica$sexo=="Homem" & base_analitica$cor_raca=="Branca"),
+          nrow(n_hb_nivel)==7)
+tabela11_monografia <- tabela19 |>
+  mutate(Nivel=as.character(`Nível de instrução`)) |>
+  left_join(n_hb_nivel,by="Nivel") |>
+  select(`Nível de instrução`, HB_n, `Homens negros`, `Mulheres brancas`, `Mulheres negras`)
+stopifnot(!anyNA(tabela11_monografia$HB_n))
+write_excel_csv2(tabela11_monografia,"tabela11_diferencial_por_nivel_M5_com_n.csv")
+knitr::kable(tabela11_monografia,digits=1,caption="Monografia, Tabela 11: diferenciais por nível (%), com n de homens brancos")
+ic12_monografia <- ic12_monografia |> left_join(n_hb_nivel,by="Nivel") |> relocate(HB_n,.after=Grupo)
+stopifnot(nrow(ic12_monografia)==21,all(ic12_monografia$Estimavel),
+          all(is.finite(ic12_monografia$IC95_inf)),
+          all(is.finite(ic12_monografia$IC95_sup)))
+write_excel_csv2(ic12_monografia,"tabela12_monografia_IC95.csv")
+knitr::kable(ic12_monografia,digits=1,caption="Monografia, Tabela 12: contrastes e IC95%")
+stopifnot(all(is.finite(tabela15$`Equivalente binário inicial (%)`)),
+  all(tabela15$`Coeficiente superior HB (Base)`>0))
+
+correspondencia <- tibble::tribble(
+ ~Saida_Rmd,~Monografia,~CSV,
+ "Tabela 1","Tabela 1","tabela1_composicao_amostra.csv",
+ "Tabela 2","Tabela 2","tabela2_caracteristicas_medias.csv",
+ "Tabela 2A","Tabela 3","tabela2a_distribuicao_escolaridade.csv",
+ "Tabela 3","Tabela 4","tabela3_rendimento_hora_medio.csv",
+ "Tabela 6","Tabela 5","tabela6_distribuicao_atividade.csv",
+ "Tabela 6A","Tabela 6","tabela6a_composicao_por_atividade.csv",
+ "Tabela 7","Tabela 7","tabela7_participacao_sexo_atividade.csv",
+ "Tabela 8","Tabela 8","tabela8_rendimento_por_atividade.csv",
+ "Tabela 8A","Tabela 9","tabela8a_rendimento_por_grupamento.csv",
+ "Tabela 16","Tabela 10","tabela16_escolaridade_comparada.csv",
+ "Tabela 19 (com n de homens brancos)","Tabela 11","tabela11_diferencial_por_nivel_M5_com_n.csv",
+ "Tabela 19 + complemento IC95%","Tabela A1 (Apêndice A)","tabela12_monografia_IC95.csv",
+ "Tabela 20","Tabela 12","tabela20_equivalencia_M5.csv",
+ "Tabela 20 + inferência M5 (IC95%)","Tabela 12 (complemento)","tabela20_M5_IC95_UPA.csv",
+ "Prêmio superior versus médio","Tabela 13","retorno_superior_vs_medio_M5.csv",
+ "Tabela 4","Tabela 14","tabela4_oaxaca_geral.csv",
+ "Períodos da pandemia","Tabela 15","tabela_oaxaca_periodos_pandemia.csv",
+ "Tabela 4B","Tabela 16","tabela4b_blocos_explicado.csv",
+ "Tabela 15","Tabela 17","tabela15_equivalencia_escolaridade.csv",
+ "Sensibilidade sem corte (Tabela 9)","Tabela 18","tabela9_sensibilidade_sem_outliers.csv",
+ "Decomposição por ano","Tabela C1 (Apêndice C)","tabela5_oaxaca_por_ano.csv",
+ "Quadro final","Quadro 6","quadro4_verificacao_hipoteses.csv"
+)
+stopifnot(all(file.exists(correspondencia$CSV)))
+write_excel_csv2(correspondencia,"correspondencia_Rmd_monografia.csv")
+knitr::kable(correspondencia,caption="Correspondência entre o relatório Rmd e a monografia")
+saveRDS(list(tabela17=tabela15,IC12=ic12_monografia,
+   correspondencia=correspondencia),"apresentacao_monografia_R12.rds")
+```
+
+
+# Delimitação interpretativa e suporte das especificações
+
+A apresentação principal é descritiva. VD4016 é o rendimento habitual mensal do trabalho principal; V4039 é sua jornada habitual semanal. O rendimento-hora real corresponde a VD4016 multiplicado por Habitual e dividido por V4039 × (52/12). V1028 pondera as estimativas pontuais. Os níveis de VD3004 são categorias, não anos exatos de estudo.
+
+Os procedimentos de incerteza já implementados são preservados e identificados: pesos replicados oficiais nas decomposições anuais estimáveis e aproximação por UPA/estrato no M5 agrupado. Isso não equivale a afirmar ausência de qualquer ajuste amostral nem a alegar reprodução integral do desenho em todos os resultados. O quadro de hipóteses usa a direção das estimativas, sem critérios de rejeição por p-valor.
+
+```{r suporte-descritivo-r9}
+suporte_r9 <- resultados_oaxaca |>
+  filter(Status=="OK") |>
+  select(Ano,Comparacao,Modelo,N_referencia,N_comparado) |>
+  pivot_wider(names_from=Modelo,values_from=c(N_referencia,N_comparado)) |>
+  mutate(Excluidos_referencia=N_referencia_Base-N_referencia_Ampliado,
+         Excluidos_comparado=N_comparado_Base-N_comparado_Ampliado)
+stopifnot(nrow(suporte_r9)==21L,
+          all(suporte_r9$Excluidos_referencia>=0),
+          all(suporte_r9$Excluidos_comparado>=0))
+write_excel_csv2(suporte_r9,"amostras_Base_Ampliado_R12.csv")
+knitr::kable(suporte_r9,caption="Suporte efetivo por comparação e especificação")
+resumo_r9 <- tabela2a |>
+  filter(grepl("Superior completo",.data[[names(tabela2a)[2]]]))
+print(resumo_r9)
+cat("\nLeitura principal descritiva; diagnósticos auxiliares não confirmam causalidade ou discriminação.\n")
+```
+
+
+# Escolaridade e rendimento dentro das atividades: apoio à discussão da Tabela 8
+
+Esta saída auxiliar cruza o mesmo recorte de atividades com a participação de superior completo, usando V1028, para aproximar as leituras de composição e qualificação. Não é um modelo de discriminação ou comparação de cargos equivalentes. As tabelas principais permanecem inalteradas.
+
+```{r qualificacao-atividade-r10}
+apoio_qualificacao_atividade <- base_analitica |>
+  group_by(atividade,grupo) |>
+  summarise(N=n(),
+    Superior_completo_pct=100*weighted.mean(escolaridade_fator=="Superior completo",peso),
+    Rendimento_hora_medio=weighted.mean(rendimento_hora,peso),
+    .groups="drop")
+stopifnot(nrow(apoio_qualificacao_atividade)==32L,
+          !anyNA(apoio_qualificacao_atividade))
+write_excel_csv2(apoio_qualificacao_atividade,
+                 "apoio_escolaridade_por_atividade_R12.csv")
+knitr::kable(apoio_qualificacao_atividade,digits=2,
+  caption="Apoio: superior completo e rendimento médio dentro de cada atividade e grupo")
+```
+
+
+## Figuras para inserção no Word
+
+Os títulos e fontes ficam fora das imagens, em parágrafos editáveis da monografia. Eixos, legendas e identificadores dos painéis são mantidos. As figuras abaixo utilizam os mesmos dados e geometrias já calculados.
+
+```{r figuras-sem-duplicacao-R11}
+figuras_word <- list(grafico1=grafico1,grafico2=grafico2,grafico3=grafico3,
+                     grafico4=grafico4,grafico5=grafico5,grafico6=grafico6)
+arquivos_word <- c(grafico1="grafico1_evolucao_rendimento_hora.png",
+ grafico2="grafico2_diferencial_percentual.png",
+ grafico3="grafico3_componentes_oaxaca.png",
+ grafico4="grafico4_distribuicao_atividade.png",
+ grafico5="grafico5_participacao_mulheres.png",
+ grafico6="grafico6_rendimento_por_atividade.png")
+for(nome in names(figuras_word)){
+ figura <- figuras_word[[nome]] + labs(title=NULL,subtitle=NULL,caption=NULL) +
+   theme(plot.title=element_blank(),plot.subtitle=element_blank(),plot.caption=element_blank())
+ stopifnot(is.null(figura$labels$title),is.null(figura$labels$caption))
+ largura <- if(nome=="grafico3") 12 else if(nome %in% c("grafico1","grafico2")) 9 else 10
+ dimensoes <- c(largura,largura*11.428236111111111/16.00023611111111)
+ ggsave(arquivos_word[[nome]],figura,width=dimensoes[1],height=dimensoes[2],dpi=300)
+}
+stopifnot(all(base_analitica$atividade_cod %in% 4:11),
+          nrow(base_analitica)==51169L)
+cat("RECORTE_SERVICOS_TABELA9_CONFIRMADO\n")
+```
